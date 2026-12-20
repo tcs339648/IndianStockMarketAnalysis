@@ -13,6 +13,83 @@ from update_data import (
 
 st.set_page_config(page_title="Beginner Indian Stock & Portfolio Advisor", page_icon="📈", layout="wide")
 
+# ISIN & Company Name -> NSE Ticker mapping for Groww / Zerodha / Upstox statements
+ISIN_TO_NSE = {
+    "INE437A01024": "APOLLOHOSP.NS",
+    "INE263A01024": "BEL.NS",
+    "INE0HOQ01053": "GROWW.NS",
+    "INE040A01034": "HDFCBANK.NS",
+    "INE009A01021": "INFY.NS",
+    "INE018A01030": "LT.NS",
+    "INE002A01018": "RELIANCE.NS",
+    "INE02A801020": "ROSSARI.NS",
+    "INE467B01029": "TCS.NS",
+    "INE090A01021": "ICICIBANK.NS",
+    "INE397D01024": "BHARTIARTL.NS",
+    "INE154A01025": "ITC.NS",
+    "INE044A01036": "SUNPHARMA.NS",
+    "INE280A01028": "TITAN.NS",
+    "INE296A01024": "BAJFINANCE.NS",
+    "INE585B01010": "MARUTI.NS",
+    "INE101A01026": "M&M.NS",
+    "INE066F01020": "HAL.NS",
+    "INE733E01010": "NTPC.NS",
+    "INE849A01020": "TRENT.NS",
+    "INE417T01026": "POLICYBZR.NS",
+    "INE758T01015": "ETERNAL.NS",
+    "INE271C01023": "DLF.NS",
+    "INE509F01011": "CUPID.NS",
+    "INE542Z01028": "KAPSTON.NS",
+}
+
+NAME_TO_NSE = {
+    "APOLLO HOSPITALS": "APOLLOHOSP.NS",
+    "BHARAT ELECTRONICS": "BEL.NS",
+    "BILLIONBRAINS GARAGE": "GROWW.NS",
+    "HDFC BANK": "HDFCBANK.NS",
+    "INFOSYS": "INFY.NS",
+    "LARSEN & TOUBRO": "LT.NS",
+    "RELIANCE INDUSTRIES": "RELIANCE.NS",
+    "ROSSARI BIOTECH": "ROSSARI.NS",
+    "TATA CONSULTANCY": "TCS.NS",
+    "ICICI BANK": "ICICIBANK.NS",
+    "BHARTI AIRTEL": "BHARTIARTL.NS",
+    "ITC": "ITC.NS",
+    "SUN PHARMACEUTICAL": "SUNPHARMA.NS",
+    "TITAN COMPANY": "TITAN.NS",
+    "BAJAJ FINANCE": "BAJFINANCE.NS",
+    "MARUTI SUZUKI": "MARUTI.NS",
+    "MAHINDRA & MAHINDRA": "M&M.NS",
+    "HINDUSTAN AERONAUTICS": "HAL.NS",
+    "NTPC": "NTPC.NS",
+    "TRENT": "TRENT.NS",
+    "PB FINTECH": "POLICYBZR.NS",
+    "POLICYBAZAAR": "POLICYBZR.NS",
+    "ZOMATO": "ETERNAL.NS",
+    "ETERNAL": "ETERNAL.NS",
+    "DLF": "DLF.NS",
+    "CUPID": "CUPID.NS",
+    "KAPSTON": "KAPSTON.NS",
+}
+
+
+def resolve_ticker(raw_val: str, isin_val: str = "") -> str:
+    isin_clean = str(isin_val).strip().upper()
+    if isin_clean in ISIN_TO_NSE:
+        return ISIN_TO_NSE[isin_clean]
+
+    s = str(raw_val).strip().upper().replace("-EQ", "")
+    if s.endswith(".NS") or s.endswith(".BO"):
+        return s
+
+    for prefix, ticker in NAME_TO_NSE.items():
+        if prefix in s:
+            return ticker
+
+    # Fallback: take first alphanumeric token if it looks like a short NSE symbol
+    token = s.split()[0] if s else ""
+    return f"{token}.NS" if token else ""
+
 
 @st.cache_data(ttl=600)
 def load_data():
@@ -25,29 +102,53 @@ def load_data():
     return master, quarters
 
 
-def normalize_broker_df(raw_df: pd.DataFrame) -> pd.DataFrame:
-    df = raw_df.copy()
-    df.columns = [str(c).strip().lower() for c in df.columns]
+def read_uploaded_holdings(uploaded_file) -> pd.DataFrame:
+    """
+    Handles Groww, Zerodha, Upstox, and Angel One holdings files—including files
+    with 8-15 metadata/summary rows above the real table header.
+    """
+    if uploaded_file.name.endswith(".csv"):
+        raw_no_hdr = pd.read_csv(uploaded_file, header=None)
+    else:
+        raw_no_hdr = pd.read_excel(uploaded_file, header=None)
 
-    sym_col = next((c for c in df.columns if any(k in c for k in ["symbol", "instrument", "scrip", "ticker"])), None)
+    header_idx = 0
+    for idx, row in raw_no_hdr.iterrows():
+        row_str = " ".join(str(v).strip().lower() for v in row.values if pd.notna(v))
+        if ("stock name" in row_str or "symbol" in row_str or "instrument" in row_str or "scrip" in row_str) and (
+            "qty" in row_str or "quantity" in row_str
+        ):
+            header_idx = idx
+            break
+
+    df = raw_no_hdr.iloc[header_idx + 1 :].copy()
+    df.columns = [str(c).strip().lower() for c in raw_no_hdr.iloc[header_idx].values]
+    df = df.dropna(how="all")
+
+    sym_col = next((c for c in df.columns if any(k in c for k in ["stock name", "symbol", "instrument", "scrip", "ticker"])), None)
+    isin_col = next((c for c in df.columns if "isin" in c), None)
     qty_col = next((c for c in df.columns if any(k in c for k in ["qty", "quantity", "net qty", "shares"])), None)
-    avg_col = next((c for c in df.columns if any(k in c for k in ["avg", "buy price", "cost", "average"])), None)
+    avg_col = next((c for c in df.columns if any(k in c for k in ["average buy", "avg", "buy price", "cost", "average"])), None)
+    cmp_col = next((c for c in df.columns if any(k in c for k in ["closing price", "ltp", "current price", "market price"])), None)
 
     if sym_col is None or qty_col is None:
         return pd.DataFrame()
 
     out = pd.DataFrame()
-    out["symbol"] = (
-        df[sym_col]
-        .astype(str)
-        .str.strip()
-        .str.upper()
-        .str.replace("-EQ", "", regex=False)
-        .apply(lambda s: s if (s.endswith(".NS") or s.endswith(".BO")) else f"{s}.NS")
-    )
+    out["raw_name"] = df[sym_col].astype(str).str.strip()
+    out["isin"] = df[isin_col].astype(str).str.strip() if isin_col else ""
+    out["symbol"] = [resolve_ticker(r, i) for r, i in zip(out["raw_name"], out["isin"])]
     out["qty"] = pd.to_numeric(df[qty_col], errors="coerce").fillna(0)
     out["avg_price"] = pd.to_numeric(df[avg_col], errors="coerce").fillna(0) if avg_col else 0.0
-    out = out[out["qty"] > 0].groupby("symbol", as_index=False).agg({"qty": "sum", "avg_price": "mean"})
+    out["broker_cmp"] = pd.to_numeric(df[cmp_col], errors="coerce").fillna(np.nan) if cmp_col else np.nan
+
+    out = out[(out["qty"] > 0) & (out["symbol"] != "")]
+    out = out.groupby("symbol", as_index=False).agg({
+        "raw_name": "first",
+        "qty": "sum",
+        "avg_price": "mean",
+        "broker_cmp": "first",
+    })
     return out
 
 
@@ -59,7 +160,7 @@ st.caption(
 # Sidebar Controls & Instant Single-Stock Auto-Analyzer
 with st.sidebar:
     st.header("⚡ Instant Stock Lookup")
-    quick_sym = st.text_input("Type any NSE Symbol (e.g., WIPRO, TATASTEEL)", placeholder="e.g. WIPRO")
+    quick_sym = st.text_input("Type any NSE Symbol (e.g., WIPRO, GROWW, ROSSARI)", placeholder="e.g. GROWW")
     if st.button("Analyze & Add to Database"):
         if quick_sym.strip():
             with st.spinner(f"Auto-fetching financials & risk flags for {quick_sym.upper()}..."):
@@ -150,7 +251,7 @@ with tab1:
 with tab2:
     st.subheader("💼 Upload Your Holdings & Check Your Portfolio's Current P/E")
     st.write(
-        "Upload a CSV/Excel file from Zerodha, Groww, Upstox, or Angel One (columns like `Symbol`, `Qty`, `Avg Cost`)—or test with the sample portfolio below."
+        "Supports Groww, Zerodha, Upstox, and Angel One holdings statements (`.xlsx` or `.csv`)—even with summary headers at the top."
     )
 
     col_up, col_sample = st.columns([2, 1])
@@ -159,20 +260,22 @@ with tab2:
 
     port_df = pd.DataFrame()
     if uploaded_file is not None:
-        raw = pd.read_csv(uploaded_file) if uploaded_file.name.endswith(".csv") else pd.read_excel(uploaded_file)
-        port_df = normalize_broker_df(raw)
+        port_df = read_uploaded_holdings(uploaded_file)
+        if port_df.empty:
+            st.error("Could not detect Stock Name/Symbol and Quantity columns in this file.")
     elif use_sample:
         port_df = pd.DataFrame({
             "symbol": ["TCS.NS", "HDFCBANK.NS", "ITC.NS", "TRENT.NS", "CUPID.NS"],
+            "raw_name": ["TCS", "HDFC Bank", "ITC", "Trent", "Cupid"],
             "qty": [10, 25, 80, 3, 50],
             "avg_price": [3800.0, 1620.0, 440.0, 5200.0, 180.0],
+            "broker_cmp": [np.nan] * 5,
         })
 
     if not port_df.empty:
-        # Auto-fetch any portfolio tickers missing from stocks.db
         missing_syms = [s for s in port_df["symbol"] if s not in set(master_df["symbol"])]
         if missing_syms:
-            with st.spinner(f"Auto-fetching data for {len(missing_syms)} portfolio stocks..."):
+            with st.spinner(f"Auto-fetching live fundamentals for {', '.join(missing_syms)}..."):
                 conn = sqlite3.connect(DB_PATH)
                 init_db(conn)
                 live_asm = fetch_nse_asm_symbols()
@@ -183,12 +286,12 @@ with tab2:
                 master_df, quarters_df = load_data()
 
         merged = pd.merge(port_df, master_df, on="symbol", how="left")
-        merged["current_value"] = merged["qty"] * merged["price"].fillna(merged["avg_price"])
+        merged["effective_price"] = merged["price"].fillna(merged["broker_cmp"]).fillna(merged["avg_price"])
+        merged["current_value"] = merged["qty"] * merged["effective_price"]
         merged["invested_value"] = merged["qty"] * merged["avg_price"]
         merged["pnl"] = merged["current_value"] - merged["invested_value"]
         merged["weight_pct"] = (merged["current_value"] / merged["current_value"].sum()) * 100
 
-        # True Earnings-Yield Weighted Portfolio P/E = Total Portfolio Value / Total Look-Through Earnings
         valid_pe = merged[(merged["pe"].notna()) & (merged["pe"] > 0)].copy()
         if not valid_pe.empty and valid_pe["current_value"].sum() > 0:
             lookthrough_earnings = (valid_pe["current_value"] / valid_pe["pe"]).sum()
@@ -220,7 +323,7 @@ with tab2:
 
         def portfolio_action(row):
             if "AVOID" in str(row["verdict"]):
-                return "🚨 EXIT / REVIEW (Risk Veto)"
+                return "🚨 REVIEW / HIGH P/E VETO"
             if row["weight_pct"] > 25:
                 return "⚖️ TRIM CONCENTRATION (>25%)"
             if "STRONG BUY" in str(row["verdict"]) or "ACCUMULATE" in str(row["verdict"]):
@@ -228,14 +331,15 @@ with tab2:
             return "⏸️ HOLD (Do Not Chase)"
 
         merged["portfolio_signal"] = merged.apply(portfolio_action, axis=1)
+        merged["display_name"] = merged["name"].fillna(merged["raw_name"])
 
         st.dataframe(
             merged[[
-                "symbol", "name", "sector", "qty", "current_value", "weight_pct",
+                "symbol", "display_name", "sector", "qty", "current_value", "weight_pct",
                 "pe", "peg", "score", "portfolio_signal", "veto_reasons"
             ]].rename(columns={
                 "symbol": "Symbol",
-                "name": "Company",
+                "display_name": "Company",
                 "sector": "Sector",
                 "qty": "Qty",
                 "current_value": "Value (₹)",
@@ -251,7 +355,7 @@ with tab2:
         )
 
         st.markdown("#### Sector Allocation Breakdown")
-        sec_df = merged.groupby("sector", as_index=False)["current_value"].sum().set_index("sector")
+        sec_df = merged.fillna({"sector": "Other"}).groupby("sector", as_index=False)["current_value"].sum().set_index("sector")
         st.bar_chart(sec_df)
 
 # --- TAB 3: ANALYST QUESTIONNAIRE FOR FRESH CAPITAL ---
