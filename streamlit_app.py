@@ -13,6 +13,81 @@ from update_data import (
 
 st.set_page_config(page_title="Beginner Indian Stock & Portfolio Advisor", page_icon="📈", layout="wide")
 
+ISIN_TO_NSE = {
+    "INE437A01024": "APOLLOHOSP.NS",
+    "INE263A01024": "BEL.NS",
+    "INE0HOQ01053": "GROWW.NS",
+    "INE040A01034": "HDFCBANK.NS",
+    "INE009A01021": "INFY.NS",
+    "INE018A01030": "LT.NS",
+    "INE002A01018": "RELIANCE.NS",
+    "INE02A801020": "ROSSARI.NS",
+    "INE467B01029": "TCS.NS",
+    "INE090A01021": "ICICIBANK.NS",
+    "INE397D01024": "BHARTIARTL.NS",
+    "INE154A01025": "ITC.NS",
+    "INE044A01036": "SUNPHARMA.NS",
+    "INE280A01028": "TITAN.NS",
+    "INE296A01024": "BAJFINANCE.NS",
+    "INE585B01010": "MARUTI.NS",
+    "INE101A01026": "M&M.NS",
+    "INE066F01020": "HAL.NS",
+    "INE733E01010": "NTPC.NS",
+    "INE849A01020": "TRENT.NS",
+    "INE417T01026": "POLICYBZR.NS",
+    "INE758T01015": "ETERNAL.NS",
+    "INE271C01023": "DLF.NS",
+    "INE509F01011": "CUPID.NS",
+    "INE542Z01028": "KAPSTON.NS",
+}
+
+NAME_TO_NSE = {
+    "APOLLO HOSPITALS": "APOLLOHOSP.NS",
+    "BHARAT ELECTRONICS": "BEL.NS",
+    "BILLIONBRAINS GARAGE": "GROWW.NS",
+    "HDFC BANK": "HDFCBANK.NS",
+    "INFOSYS": "INFY.NS",
+    "LARSEN & TOUBRO": "LT.NS",
+    "RELIANCE INDUSTRIES": "RELIANCE.NS",
+    "ROSSARI BIOTECH": "ROSSARI.NS",
+    "TATA CONSULTANCY": "TCS.NS",
+    "ICICI BANK": "ICICIBANK.NS",
+    "BHARTI AIRTEL": "BHARTIARTL.NS",
+    "ITC": "ITC.NS",
+    "SUN PHARMACEUTICAL": "SUNPHARMA.NS",
+    "TITAN COMPANY": "TITAN.NS",
+    "BAJAJ FINANCE": "BAJFINANCE.NS",
+    "MARUTI SUZUKI": "MARUTI.NS",
+    "MAHINDRA & MAHINDRA": "M&M.NS",
+    "HINDUSTAN AERONAUTICS": "HAL.NS",
+    "NTPC": "NTPC.NS",
+    "TRENT": "TRENT.NS",
+    "PB FINTECH": "POLICYBZR.NS",
+    "POLICYBAZAAR": "POLICYBZR.NS",
+    "ZOMATO": "ETERNAL.NS",
+    "ETERNAL": "ETERNAL.NS",
+    "DLF": "DLF.NS",
+    "CUPID": "CUPID.NS",
+    "KAPSTON": "KAPSTON.NS",
+}
+
+
+def resolve_ticker(raw_val: str, isin_val: str = "") -> str:
+    isin_clean = str(isin_val).strip().upper()
+    if isin_clean in ISIN_TO_NSE:
+        return ISIN_TO_NSE[isin_clean]
+
+    s = str(raw_val).strip().upper().replace("-EQ", "")
+    if s.endswith(".NS") or s.endswith(".BO"):
+        return s
+
+    for prefix, ticker in NAME_TO_NSE.items():
+        if prefix in s:
+            return ticker
+
+    token = s.split()[0] if s else ""
+    return f"{token}.NS" if token else ""
+
 
 @st.cache_data(ttl=600)
 def load_data():
@@ -25,41 +100,167 @@ def load_data():
     return master, quarters
 
 
-def normalize_broker_df(raw_df: pd.DataFrame) -> pd.DataFrame:
-    df = raw_df.copy()
-    df.columns = [str(c).strip().lower() for c in df.columns]
+def build_why_buy_now(row: pd.Series, port_ctx: dict | None = None) -> str:
+    """Builds a plain-English reason explaining why to invest (or wait) right now."""
+    reasons = []
+    verdict = str(row.get("verdict", ""))
+    upside = row.get("upside_pct")
+    roce = row.get("roce")
+    roe = row.get("roe")
+    pe = row.get("pe")
+    peg = row.get("peg")
+    pat_g = row.get("pat_growth_yoy")
+    fii_dii = row.get("fii_dii_pct")
 
-    sym_col = next((c for c in df.columns if any(k in c for k in ["symbol", "instrument", "scrip", "ticker"])), None)
+    if "WATCHLIST" in verdict:
+        reasons.append(f"Strong business, but currently expensive at {pe}x P/E—wait for a dip near ₹{row.get('fair_value')}")
+        return " | ".join(reasons)
+
+    if pd.notna(upside) and upside >= 8:
+        reasons.append(f"Trading ~{upside:.0f}% below estimated fair value (₹{row.get('fair_value')})")
+    elif pd.notna(pe) and 0 < pe <= 22:
+        reasons.append(f"Reasonably priced at {pe:.1f}x P/E (₹{pe:.0f} paid per ₹1 of profit)")
+
+    if pd.notna(peg) and 0 < peg <= 1.4:
+        reasons.append(f"Attractive PEG ({peg:.2f}) relative to profit growth")
+
+    eff = roce if pd.notna(roce) else roe
+    eff_label = "ROCE" if pd.notna(roce) else "ROE"
+    if pd.notna(eff) and eff >= 15:
+        reasons.append(f"High capital efficiency ({eff_label}: {eff:.0f}% — generates strong profit per ₹100 invested)")
+
+    if pd.notna(pat_g) and pat_g >= 12:
+        reasons.append(f"Profit growing {pat_g:.0f}% YoY")
+
+    if pd.notna(fii_dii) and fii_dii >= 15:
+        reasons.append(f"Strong institutional trust ({fii_dii:.0f}% held by Mutual Funds & FIIs)")
+
+    if port_ctx and port_ctx.get("loaded"):
+        reasons.append(f"Adds fresh {row.get('sector')} diversification to your portfolio")
+
+    return " • ".join(reasons) if reasons else f"Solid {row.get('cap_category')} compounder ({row.get('score')}/100 score)"
+
+
+def render_beginner_dictionary():
+    with st.expander("📖 Beginner's Plain-English Stock Dictionary (Click to Read Before Buying)", expanded=False):
+        d1, d2 = st.columns(2)
+        with d1:
+            st.markdown("""
+            * **P/E Ratio (Price-to-Earnings):** **How many Rupees you are paying today to buy ₹1 of the company's annual profit.** *(Example: A P/E of 20 means you pay ₹20 to earn ₹1 of yearly profit. Lower is cheaper, as long as the business is healthy.)*
+            * **PEG Ratio:** **Checks if the P/E is justified by profit growth.** Below **1.0–1.5** means you are getting fast growth at a fair price; above **2.5** means the stock is expensive.
+            * **ROE (Return on Equity):** **How much profit the company makes for every ₹100 of shareholders' money.** Above **15%** means management is multiplying owner money well.
+            * **ROCE (Return on Capital Employed):** **How much profit the company generates on ALL money used in the business (both owner money + loans).** Above **15–18%** proves a strong, profitable core business.
+            """)
+        with d2:
+            st.markdown("""
+            * **Margin of Safety %:** **How much discount you are getting compared to the stock's estimated fair value.** Positive % means it is trading cheaper than its intrinsic worth.
+            * **FII + DII Holding %:** **Percentage of the company owned by big Mutual Funds, Insurance firms, and Foreign Institutions.** High institutional ownership means professional analysts have audited the company.
+            * **OnetimeCash / Other Income:** **Extra cash from one-time events (like selling land or old investments) rather than regular daily business.** If >30% of profit comes from one-time income, don't assume it will repeat next quarter.
+            * **ASM / Surveillance Trap:** **A warning tag placed by NSE/BSE when a stock's price jumps abnormally due to operator speculation.** Beginners should avoid these completely.
+            """)
+
+
+def read_uploaded_holdings(uploaded_file) -> pd.DataFrame:
+    if uploaded_file.name.endswith(".csv"):
+        raw_no_hdr = pd.read_csv(uploaded_file, header=None)
+    else:
+        raw_no_hdr = pd.read_excel(uploaded_file, header=None)
+
+    header_idx = 0
+    for idx, row in raw_no_hdr.iterrows():
+        row_str = " ".join(str(v).strip().lower() for v in row.values if pd.notna(v))
+        if ("stock name" in row_str or "symbol" in row_str or "instrument" in row_str or "scrip" in row_str) and (
+            "qty" in row_str or "quantity" in row_str
+        ):
+            header_idx = idx
+            break
+
+    df = raw_no_hdr.iloc[header_idx + 1 :].copy()
+    df.columns = [str(c).strip().lower() for c in raw_no_hdr.iloc[header_idx].values]
+    df = df.dropna(how="all")
+
+    sym_col = next((c for c in df.columns if any(k in c for k in ["stock name", "symbol", "instrument", "scrip", "ticker"])), None)
+    isin_col = next((c for c in df.columns if "isin" in c), None)
     qty_col = next((c for c in df.columns if any(k in c for k in ["qty", "quantity", "net qty", "shares"])), None)
-    avg_col = next((c for c in df.columns if any(k in c for k in ["avg", "buy price", "cost", "average"])), None)
+    avg_col = next((c for c in df.columns if any(k in c for k in ["average buy", "avg", "buy price", "cost", "average"])), None)
+    cmp_col = next((c for c in df.columns if any(k in c for k in ["closing price", "ltp", "current price", "market price"])), None)
 
     if sym_col is None or qty_col is None:
         return pd.DataFrame()
 
     out = pd.DataFrame()
-    out["symbol"] = (
-        df[sym_col]
-        .astype(str)
-        .str.strip()
-        .str.upper()
-        .str.replace("-EQ", "", regex=False)
-        .apply(lambda s: s if (s.endswith(".NS") or s.endswith(".BO")) else f"{s}.NS")
-    )
+    out["raw_name"] = df[sym_col].astype(str).str.strip()
+    out["isin"] = df[isin_col].astype(str).str.strip() if isin_col else ""
+    out["symbol"] = [resolve_ticker(r, i) for r, i in zip(out["raw_name"], out["isin"])]
     out["qty"] = pd.to_numeric(df[qty_col], errors="coerce").fillna(0)
     out["avg_price"] = pd.to_numeric(df[avg_col], errors="coerce").fillna(0) if avg_col else 0.0
-    out = out[out["qty"] > 0].groupby("symbol", as_index=False).agg({"qty": "sum", "avg_price": "mean"})
+    out["broker_cmp"] = pd.to_numeric(df[cmp_col], errors="coerce").fillna(np.nan) if cmp_col else np.nan
+
+    out = out[(out["qty"] > 0) & (out["symbol"] != "")]
+    out = out.groupby("symbol", as_index=False).agg({
+        "raw_name": "first",
+        "qty": "sum",
+        "avg_price": "mean",
+        "broker_cmp": "first",
+    })
     return out
+
+
+def compute_time_to_exit(row: pd.Series, quarters_df: pd.DataFrame) -> str:
+    sym = row["symbol"]
+    cap = str(row.get("cap_category", ""))
+    verdict = str(row.get("verdict", ""))
+    reasons = str(row.get("veto_reasons", ""))
+    pe = row.get("pe")
+    peg = row.get("peg")
+    roe = row.get("roe")
+    pat_g = row.get("pat_growth_yoy")
+    sales_g = row.get("sales_growth_yoy")
+    ocf_r = row.get("ocf_to_pat_ratio")
+
+    if row.get("auto_asm_flag") == 1 or row.get("auto_hype_flag") == 1 or "Surveillance" in reasons or "Glamour" in reasons or "Optical" in reasons:
+        return "🚨 EXIT IMMEDIATELY (Surveillance / Hype Trap — Ignore P&L)"
+
+    q_sub = quarters_df[quarters_df["symbol"] == sym].sort_values("quarter_date", ascending=False)
+    consec_pat_drop = False
+    if len(q_sub) >= 3:
+        pats = q_sub["pat_cr"].dropna().tolist()
+        if len(pats) >= 3 and pats[0] < pats[1] < pats[2]:
+            consec_pat_drop = True
+
+    if (
+        (pd.notna(sales_g) and sales_g < -5 and pd.notna(pat_g) and pat_g < -10)
+        or (consec_pat_drop and pd.notna(roe) and roe < 10)
+    ):
+        return "🔴 EXIT NOW (Business Deteriorating — Don't Wait to Break Even)"
+
+    if pd.notna(ocf_r) and ocf_r < 0.45 and cap != "Large-Cap":
+        return "🟠 EXIT IN 1–2 TRANCHES (Weak Cash Flow Quality)"
+
+    if (pd.notna(pe) and pe > 75 and (pd.isna(pat_g) or pat_g < 15)) or (pd.notna(peg) and peg > 3.5 and cap != "Large-Cap"):
+        return "🟡 TRIM / EXIT ON RALLY (Extreme Valuation Stretch)"
+
+    if cap == "Large-Cap" and "AVOID" in verdict:
+        return "⏳ HOLD & WATCH NEXT 2 QUARTERS (Large-Cap; Review if Core Margin Drops)"
+
+    if "STRONG BUY" in verdict or "ACCUMULATE" in verdict:
+        return "🟢 NO EXIT — HOLD 3–5+ YRS (Exit Only if ROCE < 12% or 2 Weak Qtrs)"
+
+    return "🟢 HOLD & REVIEW ANNUALLY (Exit if Sector Thesis Breaks)"
 
 
 st.title("📈 Beginner Indian Stock & Portfolio Advisor")
 st.caption(
-    "Zero manual maintenance: Auto-detects NSE regulators, surveillance traps, management hype, quarterly cash quality, and portfolio P/E health."
+    "Plain-English stock screener & portfolio analyzer: Filters out operator/hype traps, explains every ratio simply, and tells you why to buy or exit."
 )
+
+# Plain-English Dictionary available right at the top
+render_beginner_dictionary()
 
 # Sidebar Controls & Instant Single-Stock Auto-Analyzer
 with st.sidebar:
     st.header("⚡ Instant Stock Lookup")
-    quick_sym = st.text_input("Type any NSE Symbol (e.g., WIPRO, TATASTEEL)", placeholder="e.g. WIPRO")
+    quick_sym = st.text_input("Type any NSE Symbol (e.g., WIPRO, GROWW, ROSSARI)", placeholder="e.g. WIPRO")
     if st.button("Analyze & Add to Database"):
         if quick_sym.strip():
             with st.spinner(f"Auto-fetching financials & risk flags for {quick_sym.upper()}..."):
@@ -77,6 +278,7 @@ with st.sidebar:
     st.divider()
     st.header("🛡️ Beginner Safety Filters")
     hide_vetoed = st.checkbox("Hide Surveillance / Hype Traps (Recommended)", value=True)
+    only_actionable_tab1 = st.checkbox("Show Only 'Buy / Accumulate' on First Page", value=False)
     cap_filter = st.multiselect(
         "Market Capitalization",
         ["Large-Cap", "Mid-Cap", "Small-Cap"],
@@ -95,62 +297,92 @@ with st.sidebar:
 
 master_df, quarters_df = load_data()
 
-filtered = master_df[master_df["cap_category"].isin(cap_filter)].copy()
-filtered = filtered[filtered["score"] >= min_score]
-filtered = filtered[(filtered["peg"].isna()) | (filtered["peg"] <= max_peg)]
-if hide_vetoed:
-    filtered = filtered[~filtered["verdict"].str.contains("AVOID", na=False)]
-
 tab1, tab2, tab3, tab4 = st.tabs([
-    "🎯 Top Buying Ideas",
-    "💼 My Portfolio & Current P/E Analyzer",
-    "🧭 Analyst Investment Planner",
+    "🎯 Top Buying Ideas (Ranked)",
+    "💼 My Portfolio, P/E & Exit Rules",
+    "🧭 Portfolio-Aware Investment Planner",
     "🔬 Stock & Quarterly Deep-Dive",
 ])
 
-# --- TAB 1: BEGINNER BUYING SUGGESTIONS ---
+# --- TAB 1: REDESIGNED BEGINNER-FIRST BUYING IDEAS ---
 with tab1:
-    st.subheader("Beginner-Safe Buying Candidates")
+    st.subheader("🎯 Where Should a Beginner Invest Right Now?")
+
+    # Prioritize Actionable Buy/Accumulate FIRST, then Watchlist (Expensive), then Hold
+    verdict_priority = {
+        "STRONG BUY (Quality + Fair Value)": 1,
+        "ACCUMULATE IN TRANCHES": 2,
+        "WATCHLIST (Good Business, Expensive)": 3,
+        "HOLD / NEUTRAL": 4,
+        "AVOID (Weak Fundamentals)": 5,
+        "AVOID (Risk / Surveillance Veto)": 6,
+    }
+
+    filtered = master_df[master_df["cap_category"].isin(cap_filter)].copy()
+    filtered = filtered[filtered["score"] >= min_score]
+    filtered = filtered[(filtered["peg"].isna()) | (filtered["peg"] <= max_peg)]
+    if hide_vetoed:
+        filtered = filtered[~filtered["verdict"].str.contains("AVOID", na=False)]
+    if only_actionable_tab1:
+        filtered = filtered[filtered["verdict"].str.contains("BUY|ACCUMULATE", na=False)]
+
+    filtered["priority"] = filtered["verdict"].map(verdict_priority).fillna(9)
+    filtered = filtered.sort_values(by=["priority", "score"], ascending=[True, False]).copy()
+    filtered["why_buy_now"] = filtered.apply(lambda r: build_why_buy_now(r), axis=1)
+
     c1, c2, c3 = st.columns(3)
     buy_count = int(master_df["verdict"].str.contains("BUY|ACCUMULATE", na=False).sum())
     watch_count = int(master_df["verdict"].str.contains("WATCHLIST", na=False).sum())
     trap_count = int(master_df["verdict"].str.contains("AVOID", na=False).sum())
 
-    c1.metric("Actionable Buy / Accumulate", f"{buy_count} Stocks")
-    c2.metric("Good Business, Wait for Dip", f"{watch_count} Stocks")
-    c3.metric("Blocked by Risk / Hype Veto", f"{trap_count} Stocks")
+    c1.metric("✅ Buy / Accumulate Now", f"{buy_count} Stocks", "Good quality + fair price")
+    c2.metric("⏳ Good Business, Wait for Dip", f"{watch_count} Stocks", "Expensive right now")
+    c3.metric("🚨 Blocked by Risk / Hype Veto", f"{trap_count} Stocks", "Hidden for your safety")
 
+    # Spotlight Top 3 Actionable Picks as Beginner Cards
+    top_buys = filtered[filtered["verdict"].str.contains("BUY|ACCUMULATE", na=False)].head(3)
+    if not top_buys.empty:
+        st.markdown("#### 🌟 Top Picks Ready to Buy / Accumulate Today")
+        card_cols = st.columns(len(top_buys))
+        for idx, (_, row) in enumerate(top_buys.iterrows()):
+            with card_cols[idx]:
+                st.success(f"**{row['name']} (`{row['symbol']}`)**")
+                st.write(
+                    f"**Price:** ₹{row['price']} | **Est. Fair Value:** ₹{row['fair_value']} "
+                    f"({row['upside_pct']}% margin of safety)"
+                )
+                st.write(f"**P/E:** {row['pe']}x *(₹{row['pe']} paid per ₹1 profit)* | **ROCE:** {row['roce']}%")
+                st.caption(f"**Why Buy Now:** {row['why_buy_now']}")
+
+    st.markdown("#### 📋 Full Screened List (Sorted by Action Signal First)")
     display_cols = [
-        "symbol", "name", "sector", "regulator", "cap_category", "price", "fair_value",
-        "upside_pct", "score", "verdict", "pe", "peg", "roce", "fii_dii_pct", "veto_reasons"
+        "verdict", "symbol", "name", "cap_category", "price", "fair_value",
+        "upside_pct", "pe", "peg", "roce", "score", "why_buy_now"
     ]
     st.dataframe(
         filtered[display_cols].rename(columns={
+            "verdict": "Action Signal",
             "symbol": "Symbol",
             "name": "Company",
-            "sector": "Sector",
-            "regulator": "Auto-Regulator",
             "cap_category": "Cap Size",
             "price": "CMP (₹)",
-            "fair_value": "Est. Fair Value (₹)",
-            "upside_pct": "Margin of Safety %",
-            "score": "Score (/100)",
-            "verdict": "Action Signal",
-            "pe": "P/E",
+            "fair_value": "Fair Value (₹)",
+            "upside_pct": "Discount %",
+            "pe": "P/E (₹ paid/₹1 profit)",
             "peg": "PEG",
             "roce": "ROCE %",
-            "fii_dii_pct": "FII+DII %",
-            "veto_reasons": "Auto Risk Check",
+            "score": "Score (/100)",
+            "why_buy_now": "Why Buy / Wait Now (Plain English)",
         }),
         use_container_width=True,
         hide_index=True,
     )
 
-# --- TAB 2: PORTFOLIO & WEIGHTED PORTFOLIO P/E ANALYZER ---
+# --- TAB 2: PORTFOLIO, WEIGHTED P/E & TIME TO EXIT ---
 with tab2:
-    st.subheader("💼 Upload Your Holdings & Check Your Portfolio's Current P/E")
+    st.subheader("💼 Upload Your Holdings: Portfolio P/E & Strict Exit Rules")
     st.write(
-        "Upload a CSV/Excel file from Zerodha, Groww, Upstox, or Angel One (columns like `Symbol`, `Qty`, `Avg Cost`)—or test with the sample portfolio below."
+        "Upload your Groww, Zerodha, Upstox, or Angel One holdings file—Tab 3 will automatically read your portfolio to personalize new investment suggestions."
     )
 
     col_up, col_sample = st.columns([2, 1])
@@ -159,20 +391,22 @@ with tab2:
 
     port_df = pd.DataFrame()
     if uploaded_file is not None:
-        raw = pd.read_csv(uploaded_file) if uploaded_file.name.endswith(".csv") else pd.read_excel(uploaded_file)
-        port_df = normalize_broker_df(raw)
+        port_df = read_uploaded_holdings(uploaded_file)
+        if port_df.empty:
+            st.error("Could not detect Stock Name/Symbol and Quantity columns in this file.")
     elif use_sample:
         port_df = pd.DataFrame({
             "symbol": ["TCS.NS", "HDFCBANK.NS", "ITC.NS", "TRENT.NS", "CUPID.NS"],
+            "raw_name": ["TCS", "HDFC Bank", "ITC", "Trent", "Cupid"],
             "qty": [10, 25, 80, 3, 50],
             "avg_price": [3800.0, 1620.0, 440.0, 5200.0, 180.0],
+            "broker_cmp": [np.nan] * 5,
         })
 
     if not port_df.empty:
-        # Auto-fetch any portfolio tickers missing from stocks.db
         missing_syms = [s for s in port_df["symbol"] if s not in set(master_df["symbol"])]
         if missing_syms:
-            with st.spinner(f"Auto-fetching data for {len(missing_syms)} portfolio stocks..."):
+            with st.spinner(f"Auto-fetching live fundamentals for {', '.join(missing_syms)}..."):
                 conn = sqlite3.connect(DB_PATH)
                 init_db(conn)
                 live_asm = fetch_nse_asm_symbols()
@@ -183,12 +417,12 @@ with tab2:
                 master_df, quarters_df = load_data()
 
         merged = pd.merge(port_df, master_df, on="symbol", how="left")
-        merged["current_value"] = merged["qty"] * merged["price"].fillna(merged["avg_price"])
+        merged["effective_price"] = merged["price"].fillna(merged["broker_cmp"]).fillna(merged["avg_price"])
+        merged["current_value"] = merged["qty"] * merged["effective_price"]
         merged["invested_value"] = merged["qty"] * merged["avg_price"]
         merged["pnl"] = merged["current_value"] - merged["invested_value"]
         merged["weight_pct"] = (merged["current_value"] / merged["current_value"].sum()) * 100
 
-        # True Earnings-Yield Weighted Portfolio P/E = Total Portfolio Value / Total Look-Through Earnings
         valid_pe = merged[(merged["pe"].notna()) & (merged["pe"] > 0)].copy()
         if not valid_pe.empty and valid_pe["current_value"].sum() > 0:
             lookthrough_earnings = (valid_pe["current_value"] / valid_pe["pe"]).sum()
@@ -198,44 +432,67 @@ with tab2:
             portfolio_pe, simple_weighted_pe = np.nan, np.nan
 
         avg_port_score = np.average(merged["score"].fillna(50), weights=merged["current_value"])
-        trap_exposure = merged[merged["verdict"].str.contains("AVOID", na=False)]["weight_pct"].sum()
+
+        severe_mask = (merged["auto_asm_flag"] == 1) | (merged["auto_hype_flag"] == 1) | (
+            (merged["cap_category"] != "Large-Cap") & merged["verdict"].str.contains("AVOID", na=False)
+        )
+        trap_exposure = merged[severe_mask]["weight_pct"].sum()
+
+        sector_weights = (
+            merged.fillna({"sector": "Other"})
+            .groupby("sector")["weight_pct"]
+            .sum()
+            .to_dict()
+        )
+        st.session_state["portfolio_context"] = {
+            "loaded": True,
+            "total_value": float(merged["current_value"].sum()),
+            "portfolio_pe": float(portfolio_pe) if pd.notna(portfolio_pe) else np.nan,
+            "avg_score": float(avg_port_score),
+            "held_symbols": set(merged["symbol"].tolist()),
+            "sector_weights": sector_weights,
+            "overweight_sectors": [sec for sec, w in sector_weights.items() if w >= 18.0],
+            "exit_flagged_symbols": merged[severe_mask]["symbol"].tolist(),
+        }
 
         p1, p2, p3, p4 = st.columns(4)
         p1.metric("Portfolio Current Value", f"₹{merged['current_value'].sum():,.0f}", f"P&L: ₹{merged['pnl'].sum():,.0f}")
         p2.metric(
-            "True Portfolio P/E (Earnings-Weighted)",
+            "True Portfolio P/E (₹ paid/₹1 profit)",
             f"{portfolio_pe:.1f}x" if pd.notna(portfolio_pe) else "N/A",
             f"Simple Avg P/E: {simple_weighted_pe:.1f}x" if pd.notna(simple_weighted_pe) else "",
         )
         p3.metric("Portfolio Quality Score", f"{avg_port_score:.0f} / 100")
-        p4.metric("High-Risk / Vetoed Exposure", f"{trap_exposure:.1f}%", "Target: 0%")
+        p4.metric("Severe Trap / Small-Cap Risk", f"{trap_exposure:.1f}%", "Target: 0%")
 
         if pd.notna(portfolio_pe):
             if portfolio_pe <= 22:
-                st.success(f"**Portfolio Valuation Verdict (P/E {portfolio_pe:.1f}x):** Comfortably valued with a healthy margin of safety.")
+                st.success(f"**Portfolio Valuation Verdict (P/E {portfolio_pe:.1f}x):** You are paying ₹{portfolio_pe:.1f} per ₹1 of portfolio profit—comfortably valued with a healthy margin of safety.")
             elif portfolio_pe <= 32:
-                st.info(f"**Portfolio Valuation Verdict (P/E {portfolio_pe:.1f}x):** Moderately priced (comparable to Nifty 50 / quality growth). Add new money selectively.")
+                st.info(f"**Portfolio Valuation Verdict (P/E {portfolio_pe:.1f}x):** You are paying ₹{portfolio_pe:.1f} per ₹1 of portfolio profit—moderately priced (similar to Nifty 50). Add new money selectively.")
             else:
-                st.warning(f"**Portfolio Valuation Verdict (P/E {portfolio_pe:.1f}x):** Expensive portfolio! High-P/E stocks are driving your valuation—prioritize value/GARP picks for fresh capital.")
+                st.warning(f"**Portfolio Valuation Verdict (P/E {portfolio_pe:.1f}x):** Expensive portfolio! High-P/E stocks are driving your valuation—prioritize value picks for fresh capital.")
 
         def portfolio_action(row):
-            if "AVOID" in str(row["verdict"]):
-                return "🚨 EXIT / REVIEW (Risk Veto)"
-            if row["weight_pct"] > 25:
-                return "⚖️ TRIM CONCENTRATION (>25%)"
+            if row.get("auto_asm_flag") == 1 or row.get("auto_hype_flag") == 1:
+                return "🚨 EXIT (Risk / Surveillance Veto)"
+            if row["weight_pct"] > 22:
+                return "⚖️ TRIM CONCENTRATION (>22%)"
             if "STRONG BUY" in str(row["verdict"]) or "ACCUMULATE" in str(row["verdict"]):
                 return "✅ HOLD / ADD ON DIPS"
             return "⏸️ HOLD (Do Not Chase)"
 
         merged["portfolio_signal"] = merged.apply(portfolio_action, axis=1)
+        merged["time_to_exit"] = merged.apply(lambda r: compute_time_to_exit(r, quarters_df), axis=1)
+        merged["display_name"] = merged["name"].fillna(merged["raw_name"])
 
         st.dataframe(
             merged[[
-                "symbol", "name", "sector", "qty", "current_value", "weight_pct",
-                "pe", "peg", "score", "portfolio_signal", "veto_reasons"
+                "symbol", "display_name", "sector", "qty", "current_value", "weight_pct",
+                "pe", "peg", "score", "portfolio_signal", "time_to_exit", "veto_reasons"
             ]].rename(columns={
                 "symbol": "Symbol",
-                "name": "Company",
+                "display_name": "Company",
                 "sector": "Sector",
                 "qty": "Qty",
                 "current_value": "Value (₹)",
@@ -244,6 +501,7 @@ with tab2:
                 "peg": "PEG",
                 "score": "Score",
                 "portfolio_signal": "Portfolio Action",
+                "time_to_exit": "TimetoExit (Even if in Loss)",
                 "veto_reasons": "Risk Audit",
             }),
             use_container_width=True,
@@ -251,13 +509,27 @@ with tab2:
         )
 
         st.markdown("#### Sector Allocation Breakdown")
-        sec_df = merged.groupby("sector", as_index=False)["current_value"].sum().set_index("sector")
+        sec_df = merged.fillna({"sector": "Other"}).groupby("sector", as_index=False)["current_value"].sum().set_index("sector")
         st.bar_chart(sec_df)
+    else:
+        st.session_state["portfolio_context"] = {"loaded": False}
 
-# --- TAB 3: ANALYST QUESTIONNAIRE FOR FRESH CAPITAL ---
+# --- TAB 3: PORTFOLIO-AWARE ANALYST QUESTIONNAIRE ---
 with tab3:
-    st.subheader("🧭 Stock Market Analyst Pre-Investment Questionnaire")
-    st.write("Answer the exact 6 questions a professional equity advisor asks before deploying fresh money:")
+    st.subheader("🧭 Portfolio-Aware Stock Market Analyst Planner")
+
+    p_ctx = st.session_state.get("portfolio_context", {"loaded": False})
+    if p_ctx.get("loaded"):
+        ow_list = p_ctx.get("overweight_sectors", [])
+        ow_str = ", ".join(ow_list) if ow_list else "None (Well Balanced)"
+        st.info(
+            f"🔗 **Linked to Your Active Portfolio (₹{p_ctx['total_value']:,.0f} | True P/E: {p_ctx['portfolio_pe']:.1f}x):** "
+            f"Suggestions below automatically **exclude stocks you already own** and **avoid overweight sectors ({ow_str})** to improve diversification and lower portfolio P/E."
+        )
+    else:
+        st.warning(
+            "💡 **Tip:** Upload your broker holdings in **Tab 2** first so this planner can tailor suggestions around your existing stocks, sector weights, and current P/E."
+        )
 
     q1, q2 = st.columns(2)
     with q1:
@@ -309,32 +581,58 @@ with tab3:
         candidates = master_df[
             (master_df["cap_category"].isin(rec_caps))
             & (~master_df["verdict"].str.contains("AVOID", na=False))
-            & (master_df["score"] >= 60)
-        ].head(5).copy()
+            & (master_df["score"] >= 58)
+        ].copy()
+
+        if p_ctx.get("loaded"):
+            held = p_ctx.get("held_symbols", set())
+            ow_secs = set(p_ctx.get("overweight_sectors", []))
+            port_pe = p_ctx.get("portfolio_pe", np.nan)
+
+            div_candidates = candidates[
+                (~candidates["symbol"].isin(held)) & (~candidates["sector"].isin(ow_secs))
+            ].copy()
+
+            if pd.notna(port_pe) and port_pe > 22:
+                div_candidates["pe_fit_bonus"] = np.where(
+                    (div_candidates["pe"].notna()) & (div_candidates["pe"] < port_pe), 15, 0
+                )
+                div_candidates = div_candidates.sort_values(by=["pe_fit_bonus", "score"], ascending=False)
+
+            if not div_candidates.empty:
+                candidates = div_candidates
+
+        candidates = candidates.head(5).copy()
 
         st.success(f"✅ **Recommended Allocation Blueprint:** {alloc_note} | **Deployment:** {deploy_style}")
         if not candidates.empty:
             per_stock = fresh_amount / len(candidates)
             candidates["suggested_allocation_rs"] = round(per_stock, 0)
             candidates["tranche_1_rs"] = round(per_stock / 3, 0) if "3 monthly" in deploy_style else round(per_stock, 0)
-            st.markdown(f"#### Top {len(candidates)} Matched Stocks for Your ₹{fresh_amount:,.0f} Plan")
+            candidates["why_buy_now"] = candidates.apply(lambda r: build_why_buy_now(r, p_ctx), axis=1)
+
+            st.markdown(f"#### Top {len(candidates)} Matched Stocks & Why We Suggest Investing Now")
             st.dataframe(
                 candidates[[
-                    "symbol", "name", "cap_category", "price", "score", "verdict",
-                    "suggested_allocation_rs", "tranche_1_rs"
+                    "symbol", "name", "sector", "cap_category", "price", "pe", "score",
+                    "suggested_allocation_rs", "tranche_1_rs", "why_buy_now"
                 ]].rename(columns={
                     "symbol": "Symbol",
                     "name": "Company",
+                    "sector": "Sector",
                     "cap_category": "Cap Bucket",
                     "price": "CMP (₹)",
+                    "pe": "P/E",
                     "score": "Score",
-                    "verdict": "Signal",
                     "suggested_allocation_rs": "Total Target (₹)",
                     "tranche_1_rs": "Buy Today / Tranche 1 (₹)",
+                    "why_buy_now": "Why Invest Now (Fundamental & Portfolio Fit)",
                 }),
                 use_container_width=True,
                 hide_index=True,
             )
+        else:
+            st.warning("No unowned candidates matched your strict filters—try widening Market Cap or lowering Minimum Quality Score in the sidebar.")
 
 # --- TAB 4: INDIVIDUAL STOCK & QUARTERLY BREAKDOWN ---
 with tab4:
@@ -349,15 +647,15 @@ with tab4:
     if "AVOID" in str(stk["verdict"]):
         st.error(f"🚨 **Hard Veto Triggered:** {stk['veto_reasons']}")
     elif "BUY" in str(stk["verdict"]) or "ACCUMULATE" in str(stk["verdict"]):
-        st.success(f"✅ **Passes All 8 Checks:** {stk['veto_reasons']}")
+        st.success(f"✅ **Why Buy Now:** {build_why_buy_now(stk)}")
     else:
-        st.warning(f"⚠️ **Valuation / Watchlist Note:** {stk['veto_reasons']}")
+        st.warning(f"⚠️ **Valuation / Watchlist Note:** {build_why_buy_now(stk)}")
 
     m1, m2, m3, m4, m5 = st.columns(5)
     m1.metric("Overall Score", f"{stk['score']} / 100")
-    m2.metric("CMP vs Fair Value", f"₹{stk['price']}", f"{stk['upside_pct']}% upside")
-    m3.metric("P/E & PEG", f"{stk['pe']}x", f"PEG: {stk['peg']}")
-    m4.metric("ROCE / ROE", f"{stk['roce']}%", f"ROE: {stk['roe']}%")
+    m2.metric("CMP vs Fair Value", f"₹{stk['price']}", f"{stk['upside_pct']}% discount")
+    m3.metric("P/E (₹ paid/₹1 profit)", f"{stk['pe']}x", f"PEG: {stk['peg']}")
+    m4.metric("ROCE / ROE (Profit/₹100)", f"{stk['roce']}%", f"ROE: {stk['roe']}%")
     m5.metric("FII + DII Holding", f"{stk['fii_dii_pct']}%", stk["cap_category"])
 
     st.info(f"**Auto-Detected Regulator ({stk['regulator']}):** {stk['notes']}")
