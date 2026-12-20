@@ -71,6 +71,15 @@ NAME_TO_NSE = {
     "KAPSTON": "KAPSTON.NS",
 }
 
+# Expanded NSE quality universe across untouched sectors (FMCG, Pharma, Power, Auto, Metals, Chemicals, Consumer)
+BONUS_DISCOVERY_SYMBOLS = [
+    "ITC.NS", "SUNPHARMA.NS", "DRREDDY.NS", "CIPLA.NS", "NTPC.NS",
+    "POWERGRID.NS", "COALINDIA.NS", "ONGC.NS", "M&M.NS", "BAJAJ-AUTO.NS",
+    "HEROMOTOCO.NS", "HINDALCO.NS", "TATASTEEL.NS", "PIDILITIND.NS",
+    "BRITANNIA.NS", "NESTLEIND.NS", "DABUR.NS", "MARICO.NS",
+    "SBIN.NS", "AXISBANK.NS", "KOTAKBANK.NS", "BAJAJFINSV.NS",
+]
+
 
 def resolve_ticker(raw_val: str, isin_val: str = "") -> str:
     isin_clean = str(isin_val).strip().upper()
@@ -112,12 +121,13 @@ def build_why_buy_now(row: pd.Series, port_ctx: dict | None = None) -> str:
     pat_g = row.get("pat_growth_yoy")
     fii_dii = row.get("fii_dii_pct")
 
-    if "WATCHLIST" in verdict:
+    if pd.notna(upside) and upside >= 30:
+        reasons.append(f"Deep Discount: Fair value (₹{row.get('fair_value')}) is {upside:.0f}% above CMP")
+    elif pd.notna(upside) and upside >= 8:
+        reasons.append(f"Trading ~{upside:.0f}% below estimated fair value (₹{row.get('fair_value')})")
+    elif "WATCHLIST" in verdict:
         reasons.append(f"Strong business, but currently expensive at {pe}x P/E—wait for a dip near ₹{row.get('fair_value')}")
         return " | ".join(reasons)
-
-    if pd.notna(upside) and upside >= 8:
-        reasons.append(f"Trading ~{upside:.0f}% below estimated fair value (₹{row.get('fair_value')})")
     elif pd.notna(pe) and 0 < pe <= 22:
         reasons.append(f"Reasonably priced at {pe:.1f}x P/E (₹{pe:.0f} paid per ₹1 of profit)")
 
@@ -127,16 +137,16 @@ def build_why_buy_now(row: pd.Series, port_ctx: dict | None = None) -> str:
     eff = roce if pd.notna(roce) else roe
     eff_label = "ROCE" if pd.notna(roce) else "ROE"
     if pd.notna(eff) and eff >= 15:
-        reasons.append(f"High capital efficiency ({eff_label}: {eff:.0f}% — generates strong profit per ₹100 invested)")
+        reasons.append(f"Strong capital efficiency ({eff_label}: {eff:.0f}% profit per ₹100 invested)")
 
     if pd.notna(pat_g) and pat_g >= 12:
         reasons.append(f"Profit growing {pat_g:.0f}% YoY")
 
     if pd.notna(fii_dii) and fii_dii >= 15:
-        reasons.append(f"Strong institutional trust ({fii_dii:.0f}% held by Mutual Funds & FIIs)")
+        reasons.append(f"High institutional trust ({fii_dii:.0f}% owned by Mutual Funds & FIIs)")
 
     if port_ctx and port_ctx.get("loaded"):
-        reasons.append(f"Adds fresh {row.get('sector')} diversification to your portfolio")
+        reasons.append(f"New untouched sector ({row.get('sector')}) diversifies your holdings")
 
     return " • ".join(reasons) if reasons else f"Solid {row.get('cap_category')} compounder ({row.get('score')}/100 score)"
 
@@ -153,7 +163,7 @@ def render_beginner_dictionary():
             """)
         with d2:
             st.markdown("""
-            * **Margin of Safety %:** **How much discount you are getting compared to the stock's estimated fair value.** Positive % means it is trading cheaper than its intrinsic worth.
+            * **Fair Value Upside % (Beyond Fair Price):** **How much higher the stock's estimated intrinsic fair value is compared to today's market price.** For example, **+35% upside** means a ₹100 stock has an estimated fair value of ₹135—giving you a strong safety cushion.
             * **FII + DII Holding %:** **Percentage of the company owned by big Mutual Funds, Insurance firms, and Foreign Institutions.** High institutional ownership means professional analysts have audited the company.
             * **OnetimeCash / Other Income:** **Extra cash from one-time events (like selling land or old investments) rather than regular daily business.** If >30% of profit comes from one-time income, don't assume it will repeat next quarter.
             * **ASM / Surveillance Trap:** **A warning tag placed by NSE/BSE when a stock's price jumps abnormally due to operator speculation.** Beginners should avoid these completely.
@@ -251,13 +261,11 @@ def compute_time_to_exit(row: pd.Series, quarters_df: pd.DataFrame) -> str:
 
 st.title("📈 Beginner Indian Stock & Portfolio Advisor")
 st.caption(
-    "Plain-English stock screener & portfolio analyzer: Filters out operator/hype traps, explains every ratio simply, and tells you why to buy or exit."
+    "Plain-English stock screener & portfolio analyzer: Filters out operator/hype traps, finds undervalued stocks in untouched sectors, and tells you why to buy or exit."
 )
 
-# Plain-English Dictionary available right at the top
 render_beginner_dictionary()
 
-# Sidebar Controls & Instant Single-Stock Auto-Analyzer
 with st.sidebar:
     st.header("⚡ Instant Stock Lookup")
     quick_sym = st.text_input("Type any NSE Symbol (e.g., WIPRO, GROWW, ROSSARI)", placeholder="e.g. WIPRO")
@@ -308,7 +316,6 @@ tab1, tab2, tab3, tab4 = st.tabs([
 with tab1:
     st.subheader("🎯 Where Should a Beginner Invest Right Now?")
 
-    # Prioritize Actionable Buy/Accumulate FIRST, then Watchlist (Expensive), then Hold
     verdict_priority = {
         "STRONG BUY (Quality + Fair Value)": 1,
         "ACCUMULATE IN TRANCHES": 2,
@@ -327,7 +334,7 @@ with tab1:
         filtered = filtered[filtered["verdict"].str.contains("BUY|ACCUMULATE", na=False)]
 
     filtered["priority"] = filtered["verdict"].map(verdict_priority).fillna(9)
-    filtered = filtered.sort_values(by=["priority", "score"], ascending=[True, False]).copy()
+    filtered = filtered.sort_values(by=["priority", "upside_pct", "score"], ascending=[True, False, False]).copy()
     filtered["why_buy_now"] = filtered.apply(lambda r: build_why_buy_now(r), axis=1)
 
     c1, c2, c3 = st.columns(3)
@@ -339,7 +346,6 @@ with tab1:
     c2.metric("⏳ Good Business, Wait for Dip", f"{watch_count} Stocks", "Expensive right now")
     c3.metric("🚨 Blocked by Risk / Hype Veto", f"{trap_count} Stocks", "Hidden for your safety")
 
-    # Spotlight Top 3 Actionable Picks as Beginner Cards
     top_buys = filtered[filtered["verdict"].str.contains("BUY|ACCUMULATE", na=False)].head(3)
     if not top_buys.empty:
         st.markdown("#### 🌟 Top Picks Ready to Buy / Accumulate Today")
@@ -349,14 +355,14 @@ with tab1:
                 st.success(f"**{row['name']} (`{row['symbol']}`)**")
                 st.write(
                     f"**Price:** ₹{row['price']} | **Est. Fair Value:** ₹{row['fair_value']} "
-                    f"({row['upside_pct']}% margin of safety)"
+                    f"(**+{row['upside_pct']}%** upside to fair value)"
                 )
                 st.write(f"**P/E:** {row['pe']}x *(₹{row['pe']} paid per ₹1 profit)* | **ROCE:** {row['roce']}%")
                 st.caption(f"**Why Buy Now:** {row['why_buy_now']}")
 
-    st.markdown("#### 📋 Full Screened List (Sorted by Action Signal First)")
+    st.markdown("#### 📋 Full Screened List (Sorted by Action Signal & Fair Value Upside)")
     display_cols = [
-        "verdict", "symbol", "name", "cap_category", "price", "fair_value",
+        "verdict", "symbol", "name", "sector", "cap_category", "price", "fair_value",
         "upside_pct", "pe", "peg", "roce", "score", "why_buy_now"
     ]
     st.dataframe(
@@ -364,10 +370,11 @@ with tab1:
             "verdict": "Action Signal",
             "symbol": "Symbol",
             "name": "Company",
+            "sector": "Sector",
             "cap_category": "Cap Size",
             "price": "CMP (₹)",
             "fair_value": "Fair Value (₹)",
-            "upside_pct": "Discount %",
+            "upside_pct": "Fair Value Upside %",
             "pe": "P/E (₹ paid/₹1 profit)",
             "peg": "PEG",
             "roce": "ROCE %",
@@ -382,7 +389,7 @@ with tab1:
 with tab2:
     st.subheader("💼 Upload Your Holdings: Portfolio P/E & Strict Exit Rules")
     st.write(
-        "Upload your Groww, Zerodha, Upstox, or Angel One holdings file—Tab 3 will automatically read your portfolio to personalize new investment suggestions."
+        "Upload your Groww, Zerodha, Upstox, or Angel One holdings file—Tab 3 will automatically exclude all sectors you already hold and find stocks with >30% Fair Value upside."
     )
 
     col_up, col_sample = st.columns([2, 1])
@@ -444,12 +451,15 @@ with tab2:
             .sum()
             .to_dict()
         )
+        held_sectors_set = set(merged["sector"].dropna().unique().tolist())
+
         st.session_state["portfolio_context"] = {
             "loaded": True,
             "total_value": float(merged["current_value"].sum()),
             "portfolio_pe": float(portfolio_pe) if pd.notna(portfolio_pe) else np.nan,
             "avg_score": float(avg_port_score),
             "held_symbols": set(merged["symbol"].tolist()),
+            "held_sectors": held_sectors_set,
             "sector_weights": sector_weights,
             "overweight_sectors": [sec for sec, w in sector_weights.items() if w >= 18.0],
             "exit_flagged_symbols": merged[severe_mask]["symbol"].tolist(),
@@ -514,21 +524,20 @@ with tab2:
     else:
         st.session_state["portfolio_context"] = {"loaded": False}
 
-# --- TAB 3: PORTFOLIO-AWARE ANALYST QUESTIONNAIRE ---
+# --- TAB 3: PORTFOLIO-AWARE ANALYST QUESTIONNAIRE (>30% FAIR VALUE & UNTOUCHED SECTORS) ---
 with tab3:
     st.subheader("🧭 Portfolio-Aware Stock Market Analyst Planner")
 
     p_ctx = st.session_state.get("portfolio_context", {"loaded": False})
     if p_ctx.get("loaded"):
-        ow_list = p_ctx.get("overweight_sectors", [])
-        ow_str = ", ".join(ow_list) if ow_list else "None (Well Balanced)"
+        held_secs_list = sorted(list(p_ctx.get("held_sectors", set())))
         st.info(
             f"🔗 **Linked to Your Active Portfolio (₹{p_ctx['total_value']:,.0f} | True P/E: {p_ctx['portfolio_pe']:.1f}x):** "
-            f"Suggestions below automatically **exclude stocks you already own** and **avoid overweight sectors ({ow_str})** to improve diversification and lower portfolio P/E."
+            f"Automatically **excluding ALL sectors you already own** ({', '.join(held_secs_list)}) and filtering for stocks trading with **≥ 30% Fair Value Upside** so you don't have to wait for a dip."
         )
     else:
         st.warning(
-            "💡 **Tip:** Upload your broker holdings in **Tab 2** first so this planner can tailor suggestions around your existing stocks, sector weights, and current P/E."
+            "💡 **Tip:** Upload your broker holdings in **Tab 2** first so this planner can exclude all your existing sectors and tailor picks around your current portfolio."
         )
 
     q1, q2 = st.columns(2)
@@ -561,6 +570,38 @@ with tab3:
             index=0,
         )
 
+    c_filt1, c_filt2 = st.columns(2)
+    min_fair_upside = c_filt1.slider(
+        "Minimum Fair Value Upside % (Default: ≥ 30% below Fair Price)",
+        min_value=0,
+        max_value=80,
+        value=30,
+        step=5,
+    )
+    exclude_all_held_sectors = c_filt2.checkbox(
+        "Strictly Exclude ALL Sectors Already in My Portfolio",
+        value=True,
+    )
+
+    if st.button("🔎 Scan Wider NSE Universe for More ≥30% Fair-Value Stocks"):
+        missing_bonus = [s for s in BONUS_DISCOVERY_SYMBOLS if s not in set(master_df["symbol"])]
+        if missing_bonus:
+            with st.spinner(f"Fetching {len(missing_bonus)} additional NSE stocks across untouched sectors (FMCG, Pharma, Power, Auto, Metals)..."):
+                conn = sqlite3.connect(DB_PATH)
+                init_db(conn)
+                live_asm = fetch_nse_asm_symbols()
+                for sym in missing_bonus:
+                    try:
+                        fetch_and_store_symbol(sym, conn, live_asm)
+                    except Exception:
+                        pass
+                conn.close()
+                st.cache_data.clear()
+            st.success("Expanded database with untouched sectors!")
+            st.rerun()
+        else:
+            st.info("All 22 bonus sector leaders are already loaded in your database!")
+
     st.divider()
     if emergency_fund == "No, this is my only savings" or horizon == "Less than 1 year (Short-term)":
         st.error(
@@ -581,28 +622,19 @@ with tab3:
         candidates = master_df[
             (master_df["cap_category"].isin(rec_caps))
             & (~master_df["verdict"].str.contains("AVOID", na=False))
-            & (master_df["score"] >= 58)
+            & (master_df["score"] >= 55)
+            & (master_df["upside_pct"].notna())
+            & (master_df["upside_pct"] >= min_fair_upside)
         ].copy()
 
         if p_ctx.get("loaded"):
-            held = p_ctx.get("held_symbols", set())
-            ow_secs = set(p_ctx.get("overweight_sectors", []))
-            port_pe = p_ctx.get("portfolio_pe", np.nan)
+            held_syms = p_ctx.get("held_symbols", set())
+            held_secs = p_ctx.get("held_sectors", set())
+            candidates = candidates[~candidates["symbol"].isin(held_syms)].copy()
+            if exclude_all_held_sectors and held_secs:
+                candidates = candidates[~candidates["sector"].isin(held_secs)].copy()
 
-            div_candidates = candidates[
-                (~candidates["symbol"].isin(held)) & (~candidates["sector"].isin(ow_secs))
-            ].copy()
-
-            if pd.notna(port_pe) and port_pe > 22:
-                div_candidates["pe_fit_bonus"] = np.where(
-                    (div_candidates["pe"].notna()) & (div_candidates["pe"] < port_pe), 15, 0
-                )
-                div_candidates = div_candidates.sort_values(by=["pe_fit_bonus", "score"], ascending=False)
-
-            if not div_candidates.empty:
-                candidates = div_candidates
-
-        candidates = candidates.head(5).copy()
+        candidates = candidates.sort_values(by=["upside_pct", "score"], ascending=[False, False]).head(5).copy()
 
         st.success(f"✅ **Recommended Allocation Blueprint:** {alloc_note} | **Deployment:** {deploy_style}")
         if not candidates.empty:
@@ -611,28 +643,35 @@ with tab3:
             candidates["tranche_1_rs"] = round(per_stock / 3, 0) if "3 monthly" in deploy_style else round(per_stock, 0)
             candidates["why_buy_now"] = candidates.apply(lambda r: build_why_buy_now(r, p_ctx), axis=1)
 
-            st.markdown(f"#### Top {len(candidates)} Matched Stocks & Why We Suggest Investing Now")
+            st.markdown(
+                f"#### Top {len(candidates)} Actionable Picks in Untouched Sectors with ≥ {min_fair_upside}% Fair Value Upside"
+            )
             st.dataframe(
                 candidates[[
-                    "symbol", "name", "sector", "cap_category", "price", "pe", "score",
-                    "suggested_allocation_rs", "tranche_1_rs", "why_buy_now"
+                    "symbol", "name", "sector", "cap_category", "price", "fair_value",
+                    "upside_pct", "pe", "score", "suggested_allocation_rs", "tranche_1_rs", "why_buy_now"
                 ]].rename(columns={
                     "symbol": "Symbol",
                     "name": "Company",
-                    "sector": "Sector",
+                    "sector": "New Untouched Sector",
                     "cap_category": "Cap Bucket",
                     "price": "CMP (₹)",
+                    "fair_value": "Est. Fair Value (₹)",
+                    "upside_pct": "Fair Value Upside %",
                     "pe": "P/E",
                     "score": "Score",
                     "suggested_allocation_rs": "Total Target (₹)",
                     "tranche_1_rs": "Buy Today / Tranche 1 (₹)",
-                    "why_buy_now": "Why Invest Now (Fundamental & Portfolio Fit)",
+                    "why_buy_now": "Why Invest Now (Ready to Buy Today — No Dip Needed)",
                 }),
                 use_container_width=True,
                 hide_index=True,
             )
         else:
-            st.warning("No unowned candidates matched your strict filters—try widening Market Cap or lowering Minimum Quality Score in the sidebar.")
+            st.warning(
+                f"Only a few stocks in the starter list are in untouched sectors with ≥ {min_fair_upside}% Fair Value upside. "
+                "Click **'🔎 Scan Wider NSE Universe for More ≥30% Fair-Value Stocks'** right above to pull 22 more NSE leaders across FMCG, Pharma, Power, Auto, and Metals—or lower the Fair Value Upside slider slightly."
+            )
 
 # --- TAB 4: INDIVIDUAL STOCK & QUARTERLY BREAKDOWN ---
 with tab4:
@@ -653,7 +692,7 @@ with tab4:
 
     m1, m2, m3, m4, m5 = st.columns(5)
     m1.metric("Overall Score", f"{stk['score']} / 100")
-    m2.metric("CMP vs Fair Value", f"₹{stk['price']}", f"{stk['upside_pct']}% discount")
+    m2.metric("CMP vs Fair Value", f"₹{stk['price']}", f"{stk['upside_pct']}% upside")
     m3.metric("P/E (₹ paid/₹1 profit)", f"{stk['pe']}x", f"PEG: {stk['peg']}")
     m4.metric("ROCE / ROE (Profit/₹100)", f"{stk['roce']}%", f"ROE: {stk['roe']}%")
     m5.metric("FII + DII Holding", f"{stk['fii_dii_pct']}%", stk["cap_category"])
