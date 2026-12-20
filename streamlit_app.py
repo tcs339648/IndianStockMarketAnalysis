@@ -13,7 +13,6 @@ from update_data import (
 
 st.set_page_config(page_title="Beginner Indian Stock & Portfolio Advisor", page_icon="📈", layout="wide")
 
-# ISIN & Company Name -> NSE Ticker mapping for Groww / Zerodha / Upstox statements
 ISIN_TO_NSE = {
     "INE437A01024": "APOLLOHOSP.NS",
     "INE263A01024": "BEL.NS",
@@ -86,7 +85,6 @@ def resolve_ticker(raw_val: str, isin_val: str = "") -> str:
         if prefix in s:
             return ticker
 
-    # Fallback: take first alphanumeric token if it looks like a short NSE symbol
     token = s.split()[0] if s else ""
     return f"{token}.NS" if token else ""
 
@@ -103,10 +101,6 @@ def load_data():
 
 
 def read_uploaded_holdings(uploaded_file) -> pd.DataFrame:
-    """
-    Handles Groww, Zerodha, Upstox, and Angel One holdings files—including files
-    with 8-15 metadata/summary rows above the real table header.
-    """
     if uploaded_file.name.endswith(".csv"):
         raw_no_hdr = pd.read_csv(uploaded_file, header=None)
     else:
@@ -152,15 +146,70 @@ def read_uploaded_holdings(uploaded_file) -> pd.DataFrame:
     return out
 
 
+def compute_time_to_exit(row: pd.Series, quarters_df: pd.DataFrame) -> str:
+    """
+    Determines TimetoExit (Even if not in profit) based on fundamental thesis breaks,
+    surveillance/hype vetoes, multi-quarter margin/profit decay, and extreme valuation bubbles.
+    """
+    sym = row["symbol"]
+    cap = str(row.get("cap_category", ""))
+    verdict = str(row.get("verdict", ""))
+    reasons = str(row.get("veto_reasons", ""))
+    pe = row.get("pe")
+    peg = row.get("peg")
+    roe = row.get("roe")
+    roce = row.get("roce")
+    pat_g = row.get("pat_growth_yoy")
+    sales_g = row.get("sales_growth_yoy")
+    ocf_r = row.get("ocf_to_pat_ratio")
+
+    # 1. Hard Operator / Surveillance / Hype Traps -> Exit Immediately regardless of P&L
+    if row.get("auto_asm_flag") == 1 or row.get("auto_hype_flag") == 1 or "Surveillance" in reasons or "Glamour" in reasons or "Optical" in reasons:
+        return "🚨 EXIT IMMEDIATELY (Surveillance / Hype Trap — Ignore P&L)"
+
+    # 2. Check consecutive quarterly deterioration in Sales/PAT/Margin
+    q_sub = quarters_df[quarters_df["symbol"] == sym].sort_values("quarter_date", ascending=False)
+    consec_pat_drop = False
+    if len(q_sub) >= 3:
+        pats = q_sub["pat_cr"].dropna().tolist()
+        if len(pats) >= 3 and pats[0] < pats[1] < pats[2]:
+            consec_pat_drop = True
+
+    # 3. Fundamental Business Decay (shrinking revenue + falling profit + weak ROE/ROCE)
+    if (
+        (pd.notna(sales_g) and sales_g < -5 and pd.notna(pat_g) and pat_g < -10)
+        or (consec_pat_drop and pd.notna(roe) and roe < 10)
+    ):
+        return "🔴 EXIT NOW (Business Deteriorating — Don't Wait to Break Even)"
+
+    # 4. Cash Conversion Breakdown (profits on paper, no real cash)
+    if pd.notna(ocf_r) and ocf_r < 0.45 and cap != "Large-Cap":
+        return "🟠 EXIT IN 1–2 TRANCHES (Weak Cash Flow Quality)"
+
+    # 5. Extreme Bubble Valuation with Slowing Growth
+    if (pd.notna(pe) and pe > 75 and (pd.isna(pat_g) or pat_g < 15)) or (pd.notna(peg) and peg > 3.5 and cap != "Large-Cap"):
+        return "🟡 TRIM / EXIT ON RALLY (Extreme Valuation Stretch)"
+
+    # 6. Blue-Chip Large-Cap with temporary one-off accounting noise
+    if cap == "Large-Cap" and "AVOID" in verdict:
+        return "⏳ HOLD & WATCH NEXT 2 QUARTERS (Large-Cap; Review if Core Margin Drops)"
+
+    # 7. Healthy Compounder
+    if "STRONG BUY" in verdict or "ACCUMULATE" in verdict:
+        return "🟢 NO EXIT — HOLD 3–5+ YRS (Exit Only if ROCE < 12% or 2 Weak Qtrs)"
+
+    return "🟢 HOLD & REVIEW ANNUALLY (Exit if Sector Thesis Breaks)"
+
+
 st.title("📈 Beginner Indian Stock & Portfolio Advisor")
 st.caption(
-    "Zero manual maintenance: Auto-detects NSE regulators, surveillance traps, management hype, quarterly cash quality, and portfolio P/E health."
+    "Portfolio-aware advisor: Auto-detects NSE regulators, surveillance traps, quarterly cash quality, true portfolio P/E, and strict exit rules."
 )
 
 # Sidebar Controls & Instant Single-Stock Auto-Analyzer
 with st.sidebar:
     st.header("⚡ Instant Stock Lookup")
-    quick_sym = st.text_input("Type any NSE Symbol (e.g., WIPRO, GROWW, ROSSARI)", placeholder="e.g. GROWW")
+    quick_sym = st.text_input("Type any NSE Symbol (e.g., WIPRO, GROWW, ROSSARI)", placeholder="e.g. WIPRO")
     if st.button("Analyze & Add to Database"):
         if quick_sym.strip():
             with st.spinner(f"Auto-fetching financials & risk flags for {quick_sym.upper()}..."):
@@ -204,8 +253,8 @@ if hide_vetoed:
 
 tab1, tab2, tab3, tab4 = st.tabs([
     "🎯 Top Buying Ideas",
-    "💼 My Portfolio & Current P/E Analyzer",
-    "🧭 Analyst Investment Planner",
+    "💼 My Portfolio, P/E & Exit Rules",
+    "🧭 Portfolio-Aware Investment Planner",
     "🔬 Stock & Quarterly Deep-Dive",
 ])
 
@@ -247,11 +296,11 @@ with tab1:
         hide_index=True,
     )
 
-# --- TAB 2: PORTFOLIO & WEIGHTED PORTFOLIO P/E ANALYZER ---
+# --- TAB 2: PORTFOLIO, WEIGHTED P/E & TIME TO EXIT ---
 with tab2:
-    st.subheader("💼 Upload Your Holdings & Check Your Portfolio's Current P/E")
+    st.subheader("💼 Upload Your Holdings: Portfolio P/E & Strict Exit Rules")
     st.write(
-        "Supports Groww, Zerodha, Upstox, and Angel One holdings statements (`.xlsx` or `.csv`)—even with summary headers at the top."
+        "Upload your Groww, Zerodha, Upstox, or Angel One holdings file—Tab 3 will automatically read your portfolio to personalize new investment suggestions."
     )
 
     col_up, col_sample = st.columns([2, 1])
@@ -301,7 +350,30 @@ with tab2:
             portfolio_pe, simple_weighted_pe = np.nan, np.nan
 
         avg_port_score = np.average(merged["score"].fillna(50), weights=merged["current_value"])
-        trap_exposure = merged[merged["verdict"].str.contains("AVOID", na=False)]["weight_pct"].sum()
+
+        # True High-Risk Exposure (strictly non-large-cap vetoes or severe business/surveillance flags)
+        severe_mask = (merged["auto_asm_flag"] == 1) | (merged["auto_hype_flag"] == 1) | (
+            (merged["cap_category"] != "Large-Cap") & merged["verdict"].str.contains("AVOID", na=False)
+        )
+        trap_exposure = merged[severe_mask]["weight_pct"].sum()
+
+        # Save live portfolio context into session_state for Tab 3
+        sector_weights = (
+            merged.fillna({"sector": "Other"})
+            .groupby("sector")["weight_pct"]
+            .sum()
+            .to_dict()
+        )
+        st.session_state["portfolio_context"] = {
+            "loaded": True,
+            "total_value": float(merged["current_value"].sum()),
+            "portfolio_pe": float(portfolio_pe) if pd.notna(portfolio_pe) else np.nan,
+            "avg_score": float(avg_port_score),
+            "held_symbols": set(merged["symbol"].tolist()),
+            "sector_weights": sector_weights,
+            "overweight_sectors": [sec for sec, w in sector_weights.items() if w >= 18.0],
+            "exit_flagged_symbols": merged[severe_mask]["symbol"].tolist(),
+        }
 
         p1, p2, p3, p4 = st.columns(4)
         p1.metric("Portfolio Current Value", f"₹{merged['current_value'].sum():,.0f}", f"P&L: ₹{merged['pnl'].sum():,.0f}")
@@ -311,7 +383,7 @@ with tab2:
             f"Simple Avg P/E: {simple_weighted_pe:.1f}x" if pd.notna(simple_weighted_pe) else "",
         )
         p3.metric("Portfolio Quality Score", f"{avg_port_score:.0f} / 100")
-        p4.metric("High-Risk / Vetoed Exposure", f"{trap_exposure:.1f}%", "Target: 0%")
+        p4.metric("Severe Trap / Small-Cap Risk", f"{trap_exposure:.1f}%", "Target: 0%")
 
         if pd.notna(portfolio_pe):
             if portfolio_pe <= 22:
@@ -322,21 +394,22 @@ with tab2:
                 st.warning(f"**Portfolio Valuation Verdict (P/E {portfolio_pe:.1f}x):** Expensive portfolio! High-P/E stocks are driving your valuation—prioritize value/GARP picks for fresh capital.")
 
         def portfolio_action(row):
-            if "AVOID" in str(row["verdict"]):
-                return "🚨 REVIEW / HIGH P/E VETO"
-            if row["weight_pct"] > 25:
-                return "⚖️ TRIM CONCENTRATION (>25%)"
+            if row.get("auto_asm_flag") == 1 or row.get("auto_hype_flag") == 1:
+                return "🚨 EXIT (Risk / Surveillance Veto)"
+            if row["weight_pct"] > 22:
+                return "⚖️ TRIM CONCENTRATION (>22%)"
             if "STRONG BUY" in str(row["verdict"]) or "ACCUMULATE" in str(row["verdict"]):
                 return "✅ HOLD / ADD ON DIPS"
             return "⏸️ HOLD (Do Not Chase)"
 
         merged["portfolio_signal"] = merged.apply(portfolio_action, axis=1)
+        merged["time_to_exit"] = merged.apply(lambda r: compute_time_to_exit(r, quarters_df), axis=1)
         merged["display_name"] = merged["name"].fillna(merged["raw_name"])
 
         st.dataframe(
             merged[[
                 "symbol", "display_name", "sector", "qty", "current_value", "weight_pct",
-                "pe", "peg", "score", "portfolio_signal", "veto_reasons"
+                "pe", "peg", "score", "portfolio_signal", "time_to_exit", "veto_reasons"
             ]].rename(columns={
                 "symbol": "Symbol",
                 "display_name": "Company",
@@ -348,6 +421,7 @@ with tab2:
                 "peg": "PEG",
                 "score": "Score",
                 "portfolio_signal": "Portfolio Action",
+                "time_to_exit": "TimetoExit (Even if in Loss)",
                 "veto_reasons": "Risk Audit",
             }),
             use_container_width=True,
@@ -357,11 +431,25 @@ with tab2:
         st.markdown("#### Sector Allocation Breakdown")
         sec_df = merged.fillna({"sector": "Other"}).groupby("sector", as_index=False)["current_value"].sum().set_index("sector")
         st.bar_chart(sec_df)
+    else:
+        st.session_state["portfolio_context"] = {"loaded": False}
 
-# --- TAB 3: ANALYST QUESTIONNAIRE FOR FRESH CAPITAL ---
+# --- TAB 3: PORTFOLIO-AWARE ANALYST QUESTIONNAIRE ---
 with tab3:
-    st.subheader("🧭 Stock Market Analyst Pre-Investment Questionnaire")
-    st.write("Answer the exact 6 questions a professional equity advisor asks before deploying fresh money:")
+    st.subheader("🧭 Portfolio-Aware Stock Market Analyst Planner")
+
+    p_ctx = st.session_state.get("portfolio_context", {"loaded": False})
+    if p_ctx.get("loaded"):
+        ow_list = p_ctx.get("overweight_sectors", [])
+        ow_str = ", ".join(ow_list) if ow_list else "None (Well Balanced)"
+        st.info(
+            f"🔗 **Linked to Your Active Portfolio (₹{p_ctx['total_value']:,.0f} | True P/E: {p_ctx['portfolio_pe']:.1f}x):** "
+            f"Suggestions below automatically **exclude stocks you already own** and **avoid overweight sectors ({ow_str})** to improve diversification and lower portfolio P/E."
+        )
+    else:
+        st.warning(
+            "💡 **Tip:** Upload your broker holdings in **Tab 2** first so this planner can tailor suggestions around your existing stocks, sector weights, and current P/E."
+        )
 
     q1, q2 = st.columns(2)
     with q1:
@@ -413,32 +501,65 @@ with tab3:
         candidates = master_df[
             (master_df["cap_category"].isin(rec_caps))
             & (~master_df["verdict"].str.contains("AVOID", na=False))
-            & (master_df["score"] >= 60)
-        ].head(5).copy()
+            & (master_df["score"] >= 58)
+        ].copy()
+
+        # Portfolio-aware filtering: exclude already-held stocks & overweight sectors, and favor lower P/E if portfolio P/E > 22
+        if p_ctx.get("loaded"):
+            held = p_ctx.get("held_symbols", set())
+            ow_secs = set(p_ctx.get("overweight_sectors", []))
+            port_pe = p_ctx.get("portfolio_pe", np.nan)
+
+            div_candidates = candidates[
+                (~candidates["symbol"].isin(held)) & (~candidates["sector"].isin(ow_secs))
+            ].copy()
+
+            if pd.notna(port_pe) and port_pe > 22:
+                # Prioritize stocks with P/E lower than current portfolio P/E to cool valuation
+                div_candidates["pe_fit_bonus"] = np.where(
+                    (div_candidates["pe"].notna()) & (div_candidates["pe"] < port_pe), 15, 0
+                )
+                div_candidates = div_candidates.sort_values(by=["pe_fit_bonus", "score"], ascending=False)
+
+            if not div_candidates.empty:
+                candidates = div_candidates
+
+        candidates = candidates.head(5).copy()
 
         st.success(f"✅ **Recommended Allocation Blueprint:** {alloc_note} | **Deployment:** {deploy_style}")
         if not candidates.empty:
             per_stock = fresh_amount / len(candidates)
             candidates["suggested_allocation_rs"] = round(per_stock, 0)
             candidates["tranche_1_rs"] = round(per_stock / 3, 0) if "3 monthly" in deploy_style else round(per_stock, 0)
-            st.markdown(f"#### Top {len(candidates)} Matched Stocks for Your ₹{fresh_amount:,.0f} Plan")
+            candidates["why_selected"] = candidates.apply(
+                lambda r: f"New sector ({r['sector']}) & P/E {r['pe']}x helps diversify your portfolio"
+                if p_ctx.get("loaded")
+                else f"Strong score ({r['score']}/100) in {r['sector']}",
+                axis=1,
+            )
+
+            st.markdown(f"#### Top {len(candidates)} Diversifying Stocks for Your ₹{fresh_amount:,.0f} Plan")
             st.dataframe(
                 candidates[[
-                    "symbol", "name", "cap_category", "price", "score", "verdict",
-                    "suggested_allocation_rs", "tranche_1_rs"
+                    "symbol", "name", "sector", "cap_category", "price", "pe", "score",
+                    "suggested_allocation_rs", "tranche_1_rs", "why_selected"
                 ]].rename(columns={
                     "symbol": "Symbol",
                     "name": "Company",
+                    "sector": "New Sector",
                     "cap_category": "Cap Bucket",
                     "price": "CMP (₹)",
+                    "pe": "P/E",
                     "score": "Score",
-                    "verdict": "Signal",
                     "suggested_allocation_rs": "Total Target (₹)",
                     "tranche_1_rs": "Buy Today / Tranche 1 (₹)",
+                    "why_selected": "Portfolio Fit Rationale",
                 }),
                 use_container_width=True,
                 hide_index=True,
             )
+        else:
+            st.warning("No unowned candidates matched your strict filters—try widening Market Cap or lowering Minimum Quality Score in the sidebar.")
 
 # --- TAB 4: INDIVIDUAL STOCK & QUARTERLY BREAKDOWN ---
 with tab4:
