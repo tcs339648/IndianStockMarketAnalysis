@@ -56,6 +56,83 @@ def classify_cap(mcap_cr: float) -> str:
     return "Small-Cap"
 
 
+def compute_dynamic_fair_pe(
+    sector: str,
+    industry: str,
+    pat_growth: float,
+    sales_growth: float,
+    roce: float,
+    roe: float,
+    de: float,
+    ocf_to_pat: float,
+    fii_dii_pct: float,
+) -> float:
+    """
+    Computes a stock-specific Dynamic Fair P/E based on:
+      1. Sector structural baseline multiple
+      2. Sustainable earnings & revenue growth (PEG-anchored)
+      3. Capital efficiency premium (ROCE / ROE)
+      4. Balance-sheet, cash-conversion & institutional quality adjustments
+    """
+    s_text = f"{sector} {industry}".lower()
+
+    # 1. Sector structural baseline P/E
+    if any(k in s_text for k in ["fmcg", "consumer defensive", "consumer cyclical", "retail", "jewel", "beverage", "paint"]):
+        base_pe = 28.0
+    elif any(k in s_text for k in ["healthcare", "hospital", "pharma", "diagnostic"]):
+        base_pe = 25.0
+    elif any(k in s_text for k in ["it", "software", "technology", "internet", "fintech"]):
+        base_pe = 22.0
+    elif any(k in s_text for k in ["capital goods", "defense", "aerospace", "industrial", "auto", "chemical"]):
+        base_pe = 20.0
+    elif any(k in s_text for k in ["bank", "financial", "nbfc", "insurance"]):
+        base_pe = 16.0
+    elif any(k in s_text for k in ["power", "utilities", "oil", "gas", "energy", "metal", "mining", "coal"]):
+        base_pe = 13.0
+    else:
+        base_pe = 18.0
+
+    # 2. Growth-driven multiple component (blends PAT & Sales growth to avoid one-quarter spikes)
+    g_candidates = [g for g in [pat_growth, sales_growth] if pd.notna(g)]
+    if g_candidates:
+        blended_growth = float(np.mean(g_candidates))
+    else:
+        blended_growth = 12.0
+    # Cap sustainable growth assumption at 32% so temporary hyper-spikes don't create bubble targets
+    sustainable_growth = min(32.0, max(5.0, blended_growth))
+    growth_pe = sustainable_growth * 1.25
+
+    dynamic_pe = 0.45 * base_pe + 0.55 * growth_pe
+
+    # 3. Capital Efficiency Premium (ROCE / ROE)
+    eff = roce if pd.notna(roce) else (roe if pd.notna(roe) else 14.0)
+    if eff >= 25.0:
+        dynamic_pe *= 1.22
+    elif eff >= 18.0:
+        dynamic_pe *= 1.12
+    elif eff < 10.0:
+        dynamic_pe *= 0.80
+
+    # 4. Balance Sheet, Cash Conversion & Institutional Backing Adjustments
+    if pd.notna(de):
+        if de <= 0.25:
+            dynamic_pe *= 1.05
+        elif de > 1.2:
+            dynamic_pe *= 0.85
+
+    if pd.notna(ocf_to_pat):
+        if ocf_to_pat >= 0.95:
+            dynamic_pe *= 1.05
+        elif ocf_to_pat < 0.60:
+            dynamic_pe *= 0.82
+
+    if pd.notna(fii_dii_pct) and fii_dii_pct >= 20.0:
+        dynamic_pe *= 1.05
+
+    # Sensible guardrails: 10x floor for cyclicals, 55x ceiling for high-ROCE compounders
+    return round(float(min(55.0, max(10.0, dynamic_pe))), 1)
+
+
 def fetch_nse_asm_symbols() -> set:
     """Attempts to fetch live NSE ASM surveillance list; falls back gracefully if blocked."""
     asm_syms = set()
@@ -105,7 +182,6 @@ def fetch_all_nse_candidates() -> pd.DataFrame:
         except Exception as exc:
             print(f"Warning: Could not download {url}: {exc}")
 
-    # Always merge local universe.csv so custom tickers are never lost
     try:
         local_df = pd.read_csv(UNIVERSE_CSV)
         if "symbol" in local_df.columns:
@@ -292,7 +368,6 @@ def fetch_and_store_symbol(
     if pd.isna(price) and pd.isna(mcap_cr):
         return False
 
-    # Enforce Market Cap > 5,000 Cr filter unless explicitly added by user (e.g., portfolio holding)
     if not force_include and (pd.isna(mcap_cr) or mcap_cr < min_mcap_cr):
         return False
 
@@ -402,14 +477,31 @@ def fetch_and_store_symbol(
     if (pd.isna(peg) or peg <= 0) and pd.notna(pe) and pd.notna(pat_growth) and pat_growth > 0:
         peg = pe / pat_growth
 
+    # Stock-Specific Dynamic Fair P/E (No rigid 28x cap!)
     eps = info.get("trailingEps") or np.nan
     bvps = info.get("bookValue") or np.nan
-    fair_pe = min(28.0, max(12.0, (pat_growth if pd.notna(pat_growth) and pat_growth > 0 else 15.0) * 1.15))
+    dynamic_fair_pe = compute_dynamic_fair_pe(
+        sector=sector,
+        industry=industry,
+        pat_growth=pat_growth,
+        sales_growth=sales_growth,
+        roce=roce,
+        roe=roe,
+        de=de,
+        ocf_to_pat=ocf_to_pat,
+        fii_dii_pct=fii_dii_pct,
+    )
+
     fair_val = np.nan
     if pd.notna(eps) and eps > 0:
-        earn_val = eps * fair_pe
-        book_val = (bvps * 2.5) if (pd.notna(bvps) and bvps > 0) else earn_val
-        fair_val = 0.75 * earn_val + 0.25 * book_val
+        earn_val = eps * dynamic_fair_pe
+        book_mult = 3.5 if (pd.notna(roe) and roe >= 18) else 2.2
+        book_val = (bvps * book_mult) if (pd.notna(bvps) and bvps > 0) else earn_val
+        # Banks/NBFCs rely more on Book Value; non-financials rely 80% on Dynamic Earnings Value
+        if any(k in f"{sector} {industry}".lower() for k in ["bank", "financial", "nbfc"]):
+            fair_val = 0.55 * earn_val + 0.45 * book_val
+        else:
+            fair_val = 0.80 * earn_val + 0.20 * book_val
 
     upside_pct = ((fair_val / price) - 1) * 100 if (pd.notna(fair_val) and pd.notna(price) and price > 0) else np.nan
 
@@ -432,7 +524,10 @@ def fetch_and_store_symbol(
     }
 
     score, verdict, veto_reasons = evaluate_stock(metrics)
-    notes = f"{industry or sector} | MCap: ₹{mcap_cr:,.0f} Cr | Circuit Days (1Y): {circuit_days} | Splits/Bonus (18m): {split_bonus_18m}"
+    notes = (
+        f"{industry or sector} | Dynamic Fair P/E: {dynamic_fair_pe}x | MCap: ₹{mcap_cr:,.0f} Cr | "
+        f"Circuit Days (1Y): {circuit_days}"
+    )
 
     cur.execute("""
         INSERT OR REPLACE INTO stocks_master VALUES (
@@ -499,7 +594,6 @@ def main():
         except Exception as exc:
             print(f"Error on {row['symbol']}: {exc}")
 
-    # Remove any old <5,000 Cr rows not in active portfolios
     conn.execute("DELETE FROM stocks_master WHERE market_cap_cr < ?", (MIN_MCAP_CR,))
     conn.commit()
     conn.close()
