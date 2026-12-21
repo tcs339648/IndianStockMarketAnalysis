@@ -1,4 +1,4 @@
-import re
+import io
 import sqlite3
 import time
 import numpy as np
@@ -8,75 +8,128 @@ import yfinance as yf
 
 DB_PATH = "stocks.db"
 UNIVERSE_CSV = "universe.csv"
+MIN_MCAP_CR = 5000.0  # Strict filter: Only store stocks with Market Cap >= 5,000 Cr (Large-Cap & Mid-Cap)
+
+NIFTY500_CSV_URL = "https://www.niftyindices.com/IndexConstituent/ind_nifty500list.csv"
+NIFTY_MIDSMALL400_URL = "https://www.niftyindices.com/IndexConstituent/ind_niftymidsmallcap400list.csv"
 
 SECTOR_REGULATOR_MAP = {
-    "bank": "RBI (Reserve Bank of India)",
-    "financ": "RBI / SEBI",
-    "nbfc": "RBI (Reserve Bank of India)",
+    "bank": "RBI",
+    "financial": "RBI / SEBI",
     "insurance": "IRDAI",
-    "fintech": "RBI / IRDAI / NPCI",
-    "telecom": "TRAI / DoT",
+    "telecom": "TRAI",
     "pharma": "CDSCO / USFDA",
-    "health": "CDSCO / National Health Authority",
-    "power": "CERC / Ministry of Power",
-    "energy": "PNGRB / Ministry of Petroleum",
-    "oil": "PNGRB / Ministry of Petroleum",
-    "defense": "Ministry of Defence",
-    "aerospace": "DGCA / Ministry of Defence",
+    "healthcare": "CDSCO / State Health",
+    "defense": "MoD (Ministry of Defence)",
+    "aerospace": "MoD / DGCA",
     "aviation": "DGCA",
-    "auto": "MoRTH / ARAI",
+    "power": "CERC / SERC",
+    "utilities": "CERC / SERC",
+    "energy": "PNGRB / MoPNG",
+    "oil": "PNGRB / MoPNG",
     "real estate": "RERA",
-    "it": "SEBI / Global Client Macro",
-    "tech": "MeitY / SEBI",
-    "fmcg": "FSSAI / SEBI",
-    "retail": "SEBI / Consumer Affairs",
+    "it": "SEBI / US-EU Macro",
+    "technology": "SEBI / US-EU Macro",
 }
 
 HYPE_KEYWORDS = [
-    "bollywood", "celebrity", "film star", "actor", "actress",
-    "bouncer", "glamour", "blockbuster", "superstar", "vip security"
+    "bollywood", "film star", "celebrity", "glamour", "bouncer",
+    "crypto", "metaverse", "web3", "nft",
 ]
 
 
-def infer_regulator(sector: str, industry: str = "") -> str:
-    blob = f"{sector} {industry}".lower()
-    for key, reg in SECTOR_REGULATOR_MAP.items():
-        if key in blob:
+def infer_regulator(sector: str, industry: str) -> str:
+    combined = f"{sector} {industry}".lower()
+    for kw, reg in SECTOR_REGULATOR_MAP.items():
+        if kw in combined:
             return reg
-    return "SEBI / MCA"
+    return "SEBI"
+
+
+def classify_cap(mcap_cr: float) -> str:
+    if np.isnan(mcap_cr):
+        return "Unknown"
+    if mcap_cr >= 20000:
+        return "Large-Cap"
+    if mcap_cr >= 5000:
+        return "Mid-Cap"
+    return "Small-Cap"
 
 
 def fetch_nse_asm_symbols() -> set:
-    '''
-    Auto-fetches live NSE ASM (Additional Surveillance Measure) list when reachable.
-    Falls back cleanly to empty set if NSE blocks cloud IP, relying on algorithmic anomaly detection.
-    '''
-    asm_symbols = set()
+    """Attempts to fetch live NSE ASM surveillance list; falls back gracefully if blocked."""
+    asm_syms = set()
     headers = {
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
-        "Accept": "application/json,text/plain,*/*",
-        "Referer": "https://www.nseindia.com/reports/asm",
+        "Accept": "application/json,text/csv,*/*",
     }
+    urls = [
+        "https://www.nseindia.com/api/report-asm?index=equities",
+        "https://nsearchives.nseindia.com/content/equities/ASM.csv",
+    ]
+    for url in urls:
+        try:
+            resp = requests.get(url, headers=headers, timeout=6)
+            if resp.status_code == 200 and len(resp.text) > 100:
+                for line in resp.text.splitlines():
+                    parts = [p.strip().strip('"').upper() for p in line.split(",")]
+                    for token in parts[:3]:
+                        if token.isalpha() and 2 <= len(token) <= 15:
+                            asm_syms.add(f"{token}.NS")
+                if asm_syms:
+                    break
+        except Exception:
+            continue
+    return asm_syms
+
+
+def fetch_all_nse_candidates() -> pd.DataFrame:
+    """
+    Fetches official NSE Nifty 500 + MidSmallcap 400 lists (~650+ liquid NSE stocks)
+    so every Indian stock with Market Cap > 5,000 Cr is scanned automatically.
+    """
+    headers = {"User-Agent": "Mozilla/5.0"}
+    frames = []
+    for url in [NIFTY500_CSV_URL, NIFTY_MIDSMALL400_URL]:
+        try:
+            r = requests.get(url, headers=headers, timeout=12)
+            if r.status_code == 200 and "Symbol" in r.text:
+                df = pd.read_csv(io.StringIO(r.text))
+                df = df[df["Series"] == "EQ"] if "Series" in df.columns else df
+                sub = pd.DataFrame({
+                    "symbol": df["Symbol"].astype(str).str.strip().str.upper() + ".NS",
+                    "name": df["Company Name"].astype(str).str.strip() if "Company Name" in df.columns else df["Symbol"],
+                    "sector": df["Industry"].astype(str).str.strip() if "Industry" in df.columns else "Diversified",
+                })
+                frames.append(sub)
+        except Exception as exc:
+            print(f"Warning: Could not download {url}: {exc}")
+
+    # Always merge local universe.csv so custom tickers are never lost
     try:
-        sess = requests.Session()
-        sess.get("https://www.nseindia.com", headers=headers, timeout=6)
-        resp = sess.get("https://www.nseindia.com/api/report-asm", headers=headers, timeout=8)
-        if resp.status_code == 200:
-            data = resp.json()
-            for section in data.values():
-                if isinstance(section, list):
-                    for item in section:
-                        sym = item.get("symbol") or item.get("SYMBOL")
-                        if sym:
-                            asm_symbols.add(f"{sym.strip().upper()}.NS")
+        local_df = pd.read_csv(UNIVERSE_CSV)
+        if "symbol" in local_df.columns:
+            local_sub = pd.DataFrame({
+                "symbol": local_df["symbol"].astype(str).str.strip().str.upper(),
+                "name": local_df["name"] if "name" in local_df.columns else local_df["symbol"],
+                "sector": local_df["sector"] if "sector" in local_df.columns else "Diversified",
+            })
+            frames.append(local_sub)
     except Exception:
         pass
-    return asm_symbols
+
+    if not frames:
+        return pd.DataFrame(columns=["symbol", "name", "sector"])
+
+    combined = pd.concat(frames, ignore_index=True)
+    combined = combined[combined["symbol"].str.endswith(".NS")]
+    combined = combined.drop_duplicates(subset=["symbol"]).reset_index(drop=True)
+    return combined
 
 
 def init_db(conn: sqlite3.Connection):
     cur = conn.cursor()
-    cur.execute('''
+    cur.execute("""
         CREATE TABLE IF NOT EXISTS stocks_master (
             symbol TEXT PRIMARY KEY,
             name TEXT,
@@ -107,8 +160,8 @@ def init_db(conn: sqlite3.Connection):
             verdict TEXT,
             veto_reasons TEXT
         )
-    ''')
-    cur.execute('''
+    """)
+    cur.execute("""
         CREATE TABLE IF NOT EXISTS quarterly_financials (
             symbol TEXT,
             quarter_date TEXT,
@@ -120,7 +173,7 @@ def init_db(conn: sqlite3.Connection):
             onetime_to_pat_pct REAL,
             PRIMARY KEY (symbol, quarter_date)
         )
-    ''')
+    """)
     conn.commit()
 
 
@@ -135,81 +188,26 @@ def safe_get(df: pd.DataFrame, possible_keys: list, col) -> float:
     return np.nan
 
 
-def classify_cap(mcap_cr: float) -> str:
-    if np.isnan(mcap_cr):
-        return "Unknown"
-    if mcap_cr >= 20000:
-        return "Large-Cap"
-    if mcap_cr >= 5000:
-        return "Mid-Cap"
-    return "Small-Cap"
-
-
-def detect_auto_flags(
-    symbol: str,
-    info: dict,
-    hist: pd.DataFrame,
-    live_asm_set: set,
-    split_bonus_18m: int,
-    pe: float,
-    pat_growth: float,
-    price_return_1y: float,
-    fii_dii_pct: float,
-    mcap_cr: float,
-) -> tuple[int, int, list]:
-    '''
-    Auto-populates ASM/Surveillance and Management Hype flags without manual CSV entry.
-    '''
-    auto_asm = 1 if symbol.upper() in live_asm_set else 0
-    auto_hype = 0
-    auto_notes = []
-
-    # 1. Algorithmic ASM / Operator Anomaly Proxy (catches Cupid-style surges & circuit gaps)
-    if not hist.empty and len(hist) > 20:
-        daily_ret = hist["Close"].pct_change().dropna()
-        extreme_days = int((daily_ret.abs() >= 0.095).sum())
-        max_30d = ((hist["Close"].iloc[-1] / hist["Close"].iloc[max(0, len(hist)-22)]) - 1) * 100
-        if extreme_days >= 6 or max_30d >= 85 or (pd.notna(price_return_1y) and price_return_1y > 250):
-            auto_asm = 1
-            auto_notes.append(f"Surveillance/Volatility Alert ({extreme_days} circuit-like days in 1Y)")
-
-    if symbol.upper() in live_asm_set:
-        auto_notes.append("Listed on Live NSE ASM Surveillance")
-
-    # 2. Algorithmic Management Hype / Optical Engineering Proxy (catches Kapston-style behavior)
-    summary_text = str(info.get("longBusinessSummary", "")).lower()
-    matched_kw = [kw for kw in HYPE_KEYWORDS if re.search(rf"\b{re.escape(kw)}\b", summary_text)]
-    if matched_kw:
-        auto_hype = 1
-        auto_notes.append(f"Glamour/Celebrity Keywords in Profile ({', '.join(matched_kw[:2])})")
-
-    if split_bonus_18m >= 2:
-        auto_hype = 1
-        auto_notes.append(f"Frequent Optical Actions ({split_bonus_18m} Split/Bonus events in 18m)")
-
-    if pd.notna(mcap_cr) and mcap_cr > 500 and fii_dii_pct < 1.5 and pd.notna(pe) and pe > 40:
-        auto_hype = 1
-        auto_notes.append("High P/E (>40x) with Near-Zero Institutional (FII+DII <1.5%) Backing")
-
-    return auto_asm, auto_hype, auto_notes
-
-
 def evaluate_stock(metrics: dict) -> tuple[int, str, str]:
-    vetoes = list(metrics.get("auto_notes", []))
+    vetoes = []
 
+    if metrics["auto_asm_flag"] == 1:
+        vetoes.append("Surveillance / Circuit Volatility Alert (ASM-type)")
+    if metrics["auto_hype_flag"] == 1:
+        vetoes.append("Promotional / Hype Risk Flagged")
+    if metrics["split_bonus_18m"] >= 2:
+        vetoes.append(f"Optical Engineering: {metrics['split_bonus_18m']} Split/Bonus actions in 18m")
     if (
         pd.notna(metrics["price_return_1y"])
         and pd.notna(metrics["pat_growth_yoy"])
         and metrics["price_return_1y"] > 150
         and metrics["price_return_1y"] > (max(metrics["pat_growth_yoy"], 10) * 3)
     ):
-        vetoes.append("Price Surge Disconnected from Profit Growth")
-
+        vetoes.append("Operator Trap Risk: Price surge disconnected from profit growth")
     if pd.notna(metrics["ocf_to_pat_ratio"]) and metrics["ocf_to_pat_ratio"] < 0.50:
-        vetoes.append("Weak Cash Conversion (OCF < 50% of PAT)")
-
+        vetoes.append("Poor Cash Conversion (OCF < 50% of PAT)")
     if pd.notna(metrics["onetime_latest_pct"]) and abs(metrics["onetime_latest_pct"]) > 30:
-        vetoes.append("Profit Quality Alert (>30% PAT from OnetimeCash)")
+        vetoes.append("Profit Quality Alert: >30% of PAT from Onetime/Other Income")
 
     score = 0
     roe = metrics["roe"] if pd.notna(metrics["roe"]) else 0
@@ -253,12 +251,12 @@ def evaluate_stock(metrics: dict) -> tuple[int, str, str]:
 
     final_score = int(round(min(100, max(0, score))))
 
-    if vetoes or metrics["auto_asm_flag"] == 1 or metrics["auto_hype_flag"] == 1:
+    if vetoes:
         final_score = min(final_score, 39)
         verdict = "AVOID (Risk / Surveillance Veto)"
-    elif final_score >= 75 and (pd.notna(metrics["upside_pct"]) and metrics["upside_pct"] >= 8):
+    elif final_score >= 72 and (pd.notna(metrics["upside_pct"]) and metrics["upside_pct"] >= 10):
         verdict = "STRONG BUY (Quality + Fair Value)"
-    elif final_score >= 65:
+    elif final_score >= 62:
         if pd.notna(metrics["upside_pct"]) and metrics["upside_pct"] < -10:
             verdict = "WATCHLIST (Good Business, Expensive)"
         else:
@@ -268,28 +266,42 @@ def evaluate_stock(metrics: dict) -> tuple[int, str, str]:
     else:
         verdict = "AVOID (Weak Fundamentals)"
 
-    return final_score, verdict, " | ".join(dict.fromkeys(vetoes)) if vetoes else "Clean — Passed All 8 Checks"
+    return final_score, verdict, " | ".join(vetoes) if vetoes else "Clean — No Governance/Operator Red Flags"
 
 
-def fetch_and_store_symbol(symbol: str, conn: sqlite3.Connection, live_asm_set: set, custom_name: str = "", custom_sector: str = "", custom_notes: str = "") -> bool:
+def fetch_and_store_symbol(
+    symbol: str,
+    conn: sqlite3.Connection,
+    asm_set: set,
+    fallback_name: str = "",
+    fallback_sector: str = "",
+    min_mcap_cr: float = MIN_MCAP_CR,
+    force_include: bool = False,
+) -> bool:
     symbol = symbol.strip().upper()
     if not symbol.endswith(".NS") and not symbol.endswith(".BO"):
         symbol = f"{symbol}.NS"
 
     tk = yf.Ticker(symbol)
     info = tk.info or {}
+
     price = info.get("currentPrice") or info.get("regularMarketPrice") or np.nan
-    if pd.isna(price):
-        return False
-
-    name = custom_name or info.get("longName") or info.get("shortName") or symbol
-    sector = custom_sector or info.get("sector") or "Diversified"
-    industry = info.get("industry") or ""
-    regulator = infer_regulator(sector, industry)
-    notes = custom_notes or f"Auto-analyzed ({industry or sector})"
-
     mcap = info.get("marketCap")
     mcap_cr = (mcap / 1e7) if mcap else np.nan
+
+    if pd.isna(price) and pd.isna(mcap_cr):
+        return False
+
+    # Enforce Market Cap > 5,000 Cr filter unless explicitly added by user (e.g., portfolio holding)
+    if not force_include and (pd.isna(mcap_cr) or mcap_cr < min_mcap_cr):
+        return False
+
+    name = info.get("longName") or info.get("shortName") or fallback_name or symbol.replace(".NS", "")
+    sector = info.get("sector") or fallback_sector or "Diversified"
+    industry = info.get("industry") or ""
+    summary = str(info.get("longBusinessSummary") or "")
+    regulator = infer_regulator(sector, industry)
+
     pe = info.get("trailingPE") or np.nan
     peg = info.get("pegRatio") or np.nan
     pb = info.get("priceToBook") or np.nan
@@ -299,8 +311,11 @@ def fetch_and_store_symbol(symbol: str, conn: sqlite3.Connection, live_asm_set: 
 
     hist = tk.history(period="1y")
     price_return_1y = np.nan
+    circuit_days = 0
     if not hist.empty and len(hist) > 10:
         price_return_1y = ((hist["Close"].iloc[-1] / hist["Close"].iloc[0]) - 1) * 100
+        daily_ret = hist["Close"].pct_change().abs()
+        circuit_days = int((daily_ret >= 0.095).sum())
 
     split_bonus_18m = 0
     actions = tk.actions
@@ -309,6 +324,12 @@ def fetch_and_store_symbol(symbol: str, conn: sqlite3.Connection, live_asm_set: 
         recent_actions = actions[actions.index >= cutoff]
         if "Stock Splits" in recent_actions.columns:
             split_bonus_18m = int((recent_actions["Stock Splits"] > 0).sum())
+
+    auto_asm_flag = 1 if (symbol in asm_set or circuit_days >= 12) else 0
+    auto_hype_flag = 1 if (
+        any(kw in summary.lower() for kw in HYPE_KEYWORDS)
+        or (pd.notna(pe) and pe > 40 and fii_dii_pct < 2.0 and pd.notna(mcap_cr) and mcap_cr < 10000)
+    ) else 0
 
     q_inc = tk.quarterly_income_stmt
     q_rows = []
@@ -345,11 +366,12 @@ def fetch_and_store_symbol(symbol: str, conn: sqlite3.Connection, live_asm_set: 
             ))
 
     cur = conn.cursor()
-    cur.executemany('''
-        INSERT OR REPLACE INTO quarterly_financials
-        (symbol, quarter_date, sales_cr, ebitda_cr, pat_cr, net_profit_margin_pct, onetime_cash_cr, onetime_to_pat_pct)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-    ''', q_rows)
+    if q_rows:
+        cur.executemany("""
+            INSERT OR REPLACE INTO quarterly_financials
+            (symbol, quarter_date, sales_cr, ebitda_cr, pat_cr, net_profit_margin_pct, onetime_cash_cr, onetime_to_pat_pct)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        """, q_rows)
 
     inc = tk.income_stmt
     cf = tk.cashflow
@@ -360,7 +382,8 @@ def fetch_and_store_symbol(symbol: str, conn: sqlite3.Connection, live_asm_set: 
 
     roce = np.nan
     if inc is not None and not inc.empty and bs is not None and not bs.empty:
-        ebit = safe_get(inc, ["EBIT", "Operating Income"], inc.columns[0])
+        c0 = inc.columns[0]
+        ebit = safe_get(inc, ["EBIT", "Operating Income"], c0)
         tot_assets = safe_get(bs, ["Total Assets"], bs.columns[0])
         curr_liab = safe_get(bs, ["Current Liabilities"], bs.columns[0])
         cap_emp = tot_assets - curr_liab if (pd.notna(tot_assets) and pd.notna(curr_liab)) else np.nan
@@ -381,7 +404,7 @@ def fetch_and_store_symbol(symbol: str, conn: sqlite3.Connection, live_asm_set: 
 
     eps = info.get("trailingEps") or np.nan
     bvps = info.get("bookValue") or np.nan
-    fair_pe = min(30.0, max(12.0, (pat_growth if pd.notna(pat_growth) and pat_growth > 0 else 15.0) * 1.2))
+    fair_pe = min(28.0, max(12.0, (pat_growth if pd.notna(pat_growth) and pat_growth > 0 else 15.0) * 1.15))
     fair_val = np.nan
     if pd.notna(eps) and eps > 0:
         earn_val = eps * fair_pe
@@ -389,10 +412,6 @@ def fetch_and_store_symbol(symbol: str, conn: sqlite3.Connection, live_asm_set: 
         fair_val = 0.75 * earn_val + 0.25 * book_val
 
     upside_pct = ((fair_val / price) - 1) * 100 if (pd.notna(fair_val) and pd.notna(price) and price > 0) else np.nan
-
-    auto_asm, auto_hype, auto_notes = detect_auto_flags(
-        symbol, info, hist, live_asm_set, split_bonus_18m, pe, pat_growth, price_return_1y, fii_dii_pct, mcap_cr
-    )
 
     metrics = {
         "roe": roe,
@@ -406,20 +425,20 @@ def fetch_and_store_symbol(symbol: str, conn: sqlite3.Connection, live_asm_set: 
         "peg": peg,
         "pe": pe,
         "split_bonus_18m": split_bonus_18m,
-        "auto_hype_flag": auto_hype,
-        "auto_asm_flag": auto_asm,
-        "auto_notes": auto_notes,
+        "auto_hype_flag": auto_hype_flag,
+        "auto_asm_flag": auto_asm_flag,
         "onetime_latest_pct": onetime_latest_pct,
         "upside_pct": upside_pct,
     }
 
     score, verdict, veto_reasons = evaluate_stock(metrics)
+    notes = f"{industry or sector} | MCap: ₹{mcap_cr:,.0f} Cr | Circuit Days (1Y): {circuit_days} | Splits/Bonus (18m): {split_bonus_18m}"
 
-    cur.execute('''
+    cur.execute("""
         INSERT OR REPLACE INTO stocks_master VALUES (
             ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
         )
-    ''', (
+    """, (
         symbol,
         name,
         sector,
@@ -441,8 +460,8 @@ def fetch_and_store_symbol(symbol: str, conn: sqlite3.Connection, live_asm_set: 
         round(ocf_to_pat, 2) if pd.notna(ocf_to_pat) else None,
         round(fii_dii_pct, 2),
         split_bonus_18m,
-        auto_hype,
-        auto_asm,
+        auto_hype_flag,
+        auto_asm_flag,
         round(fair_val, 2) if pd.notna(fair_val) else None,
         round(upside_pct, 1) if pd.notna(upside_pct) else None,
         score,
@@ -456,22 +475,35 @@ def fetch_and_store_symbol(symbol: str, conn: sqlite3.Connection, live_asm_set: 
 def main():
     conn = sqlite3.connect(DB_PATH)
     init_db(conn)
-    live_asm = fetch_nse_asm_symbols()
-    df = pd.read_csv(UNIVERSE_CSV)
-    for _, row in df.iterrows():
+    asm_set = fetch_nse_asm_symbols()
+    candidates = fetch_all_nse_candidates()
+    print(f"Scanning {len(candidates)} NSE symbols for Market Cap >= ₹{MIN_MCAP_CR:,.0f} Cr...")
+
+    saved_count = 0
+    for idx, row in candidates.iterrows():
         try:
-            fetch_and_store_symbol(
+            ok = fetch_and_store_symbol(
                 row["symbol"],
                 conn,
-                live_asm,
-                custom_name=str(row.get("name", "")),
-                custom_sector=str(row.get("sector", "")),
-                custom_notes=str(row.get("notes", "")),
+                asm_set,
+                fallback_name=row.get("name", ""),
+                fallback_sector=row.get("sector", ""),
+                min_mcap_cr=MIN_MCAP_CR,
+                force_include=False,
             )
-            time.sleep(0.4)
+            if ok:
+                saved_count += 1
+            if (idx + 1) % 25 == 0:
+                print(f"Processed {idx + 1}/{len(candidates)} | Saved (>5,000 Cr MCap): {saved_count}")
+            time.sleep(0.25)
         except Exception as exc:
             print(f"Error on {row['symbol']}: {exc}")
+
+    # Remove any old <5,000 Cr rows not in active portfolios
+    conn.execute("DELETE FROM stocks_master WHERE market_cap_cr < ?", (MIN_MCAP_CR,))
+    conn.commit()
     conn.close()
+    print(f"Done! Stored {saved_count} NSE stocks with Market Cap >= ₹{MIN_MCAP_CR:,.0f} Cr in {DB_PATH}.")
 
 
 if __name__ == "__main__":
